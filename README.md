@@ -281,6 +281,20 @@ The constitutional framework is intended to operate through three interacting la
 
 ---
 
+### Build and Test
+
+The contracts are in [`src/SmartConstitution.sol`](src/SmartConstitution.sol) and the tests in [`test/`](test). With [Foundry](https://getfoundry.sh) installed:
+
+```bash
+git clone --recurse-submodules https://github.com/dr-armani/smart-constitution
+cd smart-constitution
+forge test
+```
+
+The contract must be compiled with `viaIR` enabled (set in `foundry.toml` and `compiler_config.json`) to stay under the 24,576-byte contract size limit.
+
+---
+
 ## Core Governance Parameters
 
 | Parameter | Value |
