@@ -5,6 +5,7 @@ import {Test} from "forge-std/Test.sol";
 import "../src/SmartConstitution.sol";
 
 /// @dev Registering 1,000,000 voters is impractical in a test, so the referendum tests set the count directly.
+/// Some election tests also set the vote counts or the number of candidates directly, to cover large elections quickly.
 contract SmartConstitutionHarness is SmartConstitution {
     constructor(
         address[3] memory _agents,
@@ -14,11 +15,23 @@ contract SmartConstitutionHarness is SmartConstitution {
     function setReferendumVoterCount(uint32 count) external {
         referendumVoterCount = count;
     }
+
+    function setVoteCount(address who, uint16 count) external {
+        candidateInfo[who].voteCount = count;
+    }
+
+    function setCandidateCount(uint256 count) external {
+        assembly {
+            sstore(candidateList.slot, count)
+        }
+    }
 }
 
 abstract contract BaseTest is Test {
     uint256 constant N_VOTERS = 1200;
     uint256 constant N_CANDIDATES = 200;
+    uint256 constant TX_GAS_CAP = 16_777_216; // EIP-7825 transaction gas cap
+    uint256 constant COUNT_BATCH = 200;
     string constant INTERIM = "Interim Constitution";
 
     SmartConstitutionHarness sc;
@@ -83,7 +96,11 @@ abstract contract BaseTest is Test {
     }
 
     function fillRegistration() internal {
-        registerCandidates(N_CANDIDATES);
+        fillRegistration(N_CANDIDATES);
+    }
+
+    function fillRegistration(uint256 nCandidates) internal {
+        registerCandidates(nCandidates);
         addAllVoters(agents[0]);
         addAllVoters(agents[1]);
     }
@@ -95,13 +112,32 @@ abstract contract BaseTest is Test {
         sc.voteCandidates(ids);
     }
 
+    /// @dev Counts all votes, `batch` candidates at a time. Returns the number and highest cost of the transactions.
+    function countAllVotes(
+        uint256 batch
+    ) internal returns (uint256 txs, uint256 maxGas) {
+        bool finished;
+        while (!finished) {
+            vm.cool(address(sc)); // Each batch is a separate transaction, so its storage starts cold
+            uint256 gasBefore = gasleft();
+            finished = sc.countVotes(batch);
+            uint256 used = gasBefore - gasleft();
+            if (used > maxGas) maxGas = used;
+            txs++;
+        }
+    }
+
     /// @dev Elects candidates 0..99, ranked by index (candidate 0 gets the most votes).
     function electMembers() internal {
         fillRegistration();
         vm.warp(sc.electionEnd() - 1 hours);
         for (uint256 v = 0; v < 100; v++) vote(v, 0, v + 1);
         vm.warp(sc.electionEnd() + 1);
-        sc.getElectionResults();
+        countAllVotes(COUNT_BATCH);
+    }
+
+    function voteCount(address who) internal view returns (uint16 count) {
+        (, , , , count, , , , ) = sc.candidateInfo(who);
     }
 
     function memberID(address who) internal view returns (uint8 id) {
@@ -220,26 +256,87 @@ contract FormationTest is BaseTest {
         registerCandidates(N_CANDIDATES);
         vm.warp(sc.startTime() + 10 weeks);
         vm.expectRevert("Call after election");
-        sc.getElectionResults();
+        sc.countVotes(COUNT_BATCH);
     }
 
-    function test_VoterVotesOnce() public {
+    function test_VoterApprovesEachCandidateOnce() public {
         fillRegistration();
         vm.warp(sc.electionEnd() - 1 hours);
         vote(0, 0, 3);
+
         uint256[] memory ids = new uint256[](1);
+        ids[0] = 2;
         vm.prank(voter(0));
-        vm.expectRevert("Already voted (>1) or not registered (<2)");
+        vm.expectRevert("Repetitive candidate index");
         sc.voteCandidates(ids);
+
+        ids = new uint256[](2);
+        (ids[0], ids[1]) = (7, 7);
+        vm.prank(voter(0));
+        vm.expectRevert("Repetitive candidate index");
+        sc.voteCandidates(ids);
+
+        assertEq(voteCount(candidate(2)), 1);
+        assertEq(voteCount(candidate(7)), 0);
+    }
+
+    /// @dev Approvals of candidates 250..259 cross a bitmap boundary (256).
+    function test_VoterCanAddApprovalsUntilTheElectionEnds() public {
+        fillRegistration(300);
+        vm.warp(sc.electionEnd() - 1 hours);
+        vote(0, 0, 255);
+        vote(0, 255, 300);
+        for (uint256 k = 0; k < 300; k++) assertEq(voteCount(candidate(k)), 1);
+
+        vm.warp(sc.electionEnd());
+        vm.prank(voter(1));
+        vm.expectRevert("Not in Election phase");
+        sc.voteCandidates(new uint256[](1));
+    }
+
+    /// @dev README i.9: a voter may approve any number of candidates.
+    function test_VoterCanApproveSevenHundredCandidates() public {
+        fillRegistration(700);
+        vm.warp(sc.electionEnd() - 1 hours);
+        for (uint256 from = 0; from < 700; from += 350) {
+            vm.cool(address(sc));
+            uint256 gasBefore = gasleft();
+            vote(0, from, from + 350);
+            assertLt(gasBefore - gasleft(), TX_GAS_CAP);
+        }
+        for (uint256 k = 0; k < 700; k++) assertEq(voteCount(candidate(k)), 1);
+    }
+
+    function test_BallotCostDoesNotGrowWithCandidates() public {
+        fillRegistration();
+        vm.warp(sc.electionEnd() - 1 hours);
+        vm.cool(address(sc));
+        uint256 gasBefore = gasleft();
+        vote(0, 0, 10);
+        uint256 used = gasBefore - gasleft();
+
+        sc.setCandidateCount(1_000_000);
+        vm.cool(address(sc));
+        gasBefore = gasleft();
+        vote(1, 10, 20);
+        assertApproxEqRel(gasBefore - gasleft(), used, 0.01e18);
     }
 
     function test_SingleRegistrationCannotVote() public {
+        (
+            address[10] memory addrs,
+            Formation.Demographic[10] memory demos
+        ) = voterBatch(0);
+        for (uint256 i = 0; i < 10; i++) addrs[i] = voter(5000 + i);
+        vm.prank(agents[2]);
+        sc.addVoter(addrs, demos);
+
         fillRegistration();
-        address extra = address(0xBEEF);
         vm.warp(sc.electionEnd() - 1 hours);
-        vm.prank(extra);
-        vm.expectRevert("Already voted (>1) or not registered (<2)");
-        sc.voteCandidates(new uint256[](0));
+        assertEq(sc.voteTime(voter(5000)), 1);
+        vm.prank(voter(5000));
+        vm.expectRevert("Not registered (<2)");
+        sc.voteCandidates(new uint256[](1));
     }
 
     function test_TopHundredElectedAndTiesFollowRegistrationOrder() public {
@@ -249,31 +346,30 @@ contract FormationTest is BaseTest {
         vote(1, 150, 200);
         vote(2, 0, 150); // Candidates 0-149: 1 vote
         vm.warp(sc.electionEnd());
-        sc.getElectionResults();
+        countAllVotes(COUNT_BATCH);
 
         for (uint256 k = 0; k < 50; k++) {
             assertEq(memberID(candidate(150 + k)), k + 1);
             assertEq(memberID(candidate(k)), 51 + k);
             assertEq(memberID(candidate(50 + k)), 0);
-            // Losing candidates keep their registration order
-            assertEq(sc.candidateList(100 + k), candidate(50 + k));
         }
         assertEq(sc.leaderAddress(), candidate(150));
     }
 
-    /// @dev Worst case for the tally: votes ascend with registration order.
-    function test_TallyFitsInOneTransaction() public {
+    function test_LeadershipFollowsVotesNotRegistrationOrder() public {
         fillRegistration();
         vm.warp(sc.electionEnd() - 1 hours);
-        for (uint256 v = 0; v < N_CANDIDATES; v++) vote(v, v, N_CANDIDATES);
+        vote(0, 150, 152);
+        vote(1, 151, 152);
         vm.warp(sc.electionEnd());
-        vm.cool(address(sc));
-        uint256 gasBefore = gasleft();
-        sc.getElectionResults();
-        assertLt(gasBefore - gasleft(), 16_777_216); // EIP-7825 transaction gas cap
-        assertEq(memberID(candidate(N_CANDIDATES - 1)), 1);
-        assertEq(memberID(candidate(100)), 100);
-        assertEq(memberID(candidate(99)), 0);
+        countAllVotes(COUNT_BATCH);
+        assertEq(sc.leaderAddress(), candidate(151));
+        vm.warp(vm.getBlockTimestamp() + 2 weeks);
+        sc.changeLeader();
+        assertEq(sc.leaderAddress(), candidate(150));
+        vm.warp(vm.getBlockTimestamp() + 2 weeks);
+        sc.changeLeader();
+        assertEq(sc.leaderAddress(), candidate(0));
     }
 
     function test_LeadershipRotatesThroughEveryMemberOnce() public {
@@ -293,6 +389,168 @@ contract FormationTest is BaseTest {
         vm.warp(vm.getBlockTimestamp() + 2 weeks);
         vm.expectRevert("Every member has led");
         sc.changeLeader();
+    }
+}
+
+contract VoteCountTest is BaseTest {
+    /// @dev Registers `n` candidates and moves to the end of the election.
+    function endElection(uint256 n) internal {
+        fillRegistration(n);
+        vm.warp(sc.electionEnd());
+    }
+
+    /// @dev Members recomputed from scratch, one selection at a time.
+    function expectedMembers(
+        uint16[] memory votes
+    ) internal pure returns (address[100] memory members) {
+        bool[] memory taken = new bool[](votes.length);
+        for (uint256 i = 0; i < 100; i++) {
+            uint256 top = votes.length;
+            for (uint256 k = 0; k < votes.length; k++) {
+                if (taken[k]) continue;
+                if (top == votes.length || votes[k] > votes[top]) top = k;
+            }
+            taken[top] = true;
+            members[i] = candidate(top);
+        }
+    }
+
+    function assertMembers(address[100] memory expected) internal view {
+        address[100] memory members = sc.getElectionResults();
+        for (uint256 i = 0; i < 100; i++) {
+            assertEq(members[i], expected[i]);
+            assertEq(memberID(expected[i]), i + 1);
+        }
+        assertEq(sc.leaderAddress(), expected[0]);
+    }
+
+    /// @dev Most expensive order: every candidate outranks all earlier ones. Votes are cast by real voters.
+    function test_SixHundredCandidatesFitTheGasCap() public {
+        uint256 n = 600;
+        fillRegistration(n);
+        vm.warp(sc.electionEnd() - 1 hours);
+        for (uint256 v = 0; v < n; v++) vote(v, v, n);
+        vm.warp(sc.electionEnd());
+
+        (uint256 txs, uint256 maxGas) = countAllVotes(COUNT_BATCH);
+        assertEq(txs, 3);
+        assertLt(maxGas, TX_GAS_CAP);
+        for (uint256 i = 0; i < 100; i++) {
+            assertEq(memberID(candidate(n - 1 - i)), i + 1);
+        }
+        assertEq(memberID(candidate(n - 101)), 0);
+    }
+
+    /// @dev The cost of a transaction depends on the batch size, not on the number of candidates.
+    function test_GasPerTransactionDoesNotGrowWithCandidates() public {
+        uint256 n = 3000;
+        endElection(n);
+        for (uint256 k = 0; k < n; k++) {
+            sc.setVoteCount(candidate(k), uint16(k + 1));
+        }
+        (uint256 txs, uint256 maxGas) = countAllVotes(COUNT_BATCH);
+        assertEq(txs, n / COUNT_BATCH);
+        assertLt(maxGas, TX_GAS_CAP);
+        assertEq(memberID(candidate(n - 1)), 1);
+        assertEq(memberID(candidate(n - 100)), 100);
+        assertEq(memberID(candidate(n - 101)), 0);
+    }
+
+    /// @dev Few distinct vote counts, so that ties occur within and across batches.
+    function testFuzz_ResultDoesNotDependOnBatches(
+        uint256 seed,
+        uint8 maxVotes
+    ) public {
+        uint256 n = 250;
+        endElection(n);
+        uint16[] memory votes = new uint16[](n);
+        for (uint256 k = 0; k < n; k++) {
+            votes[k] = uint16(
+                uint256(keccak256(abi.encode(seed, k))) %
+                    (uint256(maxVotes) + 1)
+            );
+            sc.setVoteCount(candidate(k), votes[k]);
+        }
+        bool finished;
+        for (uint256 i = 0; !finished; i++) {
+            finished = sc.countVotes(
+                1 + (uint256(keccak256(abi.encode("batch", seed, i))) % 100)
+            );
+        }
+        assertMembers(expectedMembers(votes));
+    }
+
+    function test_NobodyIsElectedUntilAllVotesAreCounted() public {
+        endElection(N_CANDIDATES);
+        assertFalse(sc.countVotes(N_CANDIDATES - 1));
+        assertEq(sc.countedCandidates(), N_CANDIDATES - 1);
+        assertFalse(sc.membersElected());
+        assertEq(sc.leaderAddress(), address(0));
+        assertEq(memberID(candidate(0)), 0);
+
+        vm.expectRevert("Votes not counted yet");
+        sc.getElectionResults();
+        vm.expectRevert("No leader yet");
+        sc.changeLeader();
+        vm.prank(candidate(0));
+        vm.expectRevert("Only members can propose proposals");
+        sc.proposeProposal("Provisions", new Payment[](0));
+
+        assertTrue(sc.countVotes(1));
+        assertTrue(sc.membersElected());
+        assertEq(memberID(candidate(0)), 1);
+    }
+
+    function test_AnyoneCanCountAndOversizedBatchIsCapped() public {
+        endElection(N_CANDIDATES);
+        sc.countVotes(1);
+        vm.prank(address(0xBEEF));
+        assertTrue(sc.countVotes(type(uint256).max));
+        assertEq(sc.countedCandidates(), N_CANDIDATES);
+    }
+
+    function test_VotesCannotBeCountedTwice() public {
+        endElection(N_CANDIDATES);
+        countAllVotes(COUNT_BATCH);
+        vm.expectRevert("Votes already counted");
+        sc.countVotes(1);
+    }
+
+    function test_EmptyBatchRejected() public {
+        endElection(N_CANDIDATES);
+        vm.expectRevert("Empty batch");
+        sc.countVotes(0);
+    }
+
+    function test_CannotCountDuringElection() public {
+        fillRegistration();
+        vm.warp(sc.electionEnd() - 1);
+        vm.expectRevert("Call after election");
+        sc.countVotes(1);
+    }
+
+    /// @dev A batch too large for its gas reverts as a whole, and a smaller one continues from the same place.
+    function test_OutOfGasBatchCanBeRetried() public {
+        endElection(600);
+        sc.countVotes(100);
+        vm.cool(address(sc));
+        try sc.countVotes{gas: 2_000_000}(500) {
+            fail();
+        } catch {}
+        assertEq(sc.countedCandidates(), 100);
+        countAllVotes(100);
+        assertEq(memberID(candidate(0)), 1);
+        assertEq(memberID(candidate(99)), 100);
+    }
+
+    function test_CandidateIdsDoNotChangeAfterElection() public {
+        endElection(N_CANDIDATES);
+        sc.setVoteCount(candidate(150), 7);
+        countAllVotes(COUNT_BATCH);
+        assertEq(sc.leaderAddress(), candidate(150));
+        for (uint256 k = 0; k < N_CANDIDATES; k++) {
+            assertEq(sc.candidateList(k), candidate(k));
+        }
     }
 }
 

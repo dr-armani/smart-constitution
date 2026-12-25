@@ -95,6 +95,9 @@ contract Formation is SharedStorage {
     mapping(address => uint256) public voteTime; // 0:not registered, 1-3:number of registrars, >3:voted at timestamp
 
     bool public membersElected = false;
+    uint256 public countedCandidates; // Candidates whose votes are counted so far
+    // Top candidates so far, best first: votes (16 bits) | inverted registration order (80 bits) | address (160 bits)
+    uint256[N_MEMBERS] private ranking;
 
     address public leaderAddress;
     uint256 public LeaderId; // Member number of the Current Leader
@@ -255,20 +258,19 @@ contract Formation is SharedStorage {
         return candidateInfo[candidateList[candidateID]];
     }
 
-    //mapping(address => uint256[]) private voter2Candidates;
+    mapping(address => mapping(uint256 => uint256)) private approvals; // voter => candidateId / 256 => bitmap
+
+    /**
+     * @notice Approve one or more candidates. Approvals are final, but a voter can add more until the election ends.
+     * @dev Each approval costs about 25,000 gas, so a ballot with more than about 500 candidates needs several calls.
+     * The cost depends on the length of the ballot, not on the number of registered candidates.
+     */
     function voteCandidates(uint256[] calldata _candidatesIds) external {
         require(getCurrentPhase() == Phase.Election, "Not in Election phase");
         require(
-            _candidatesIds.length <= candidateList.length,
-            "Invalid vote count"
+            voteTime[msg.sender] >= REQUIRED_AGENTS, // At least 2 neutral registrars should validate the voter address
+            "Not registered (<2)"
         );
-        require(
-            REQUIRED_AGENTS <= voteTime[msg.sender] && // At least 2 neutral registrars should validate the voter address
-                voteTime[msg.sender] <= NEUTRAL_REGISTRARS, // Not voted yet.
-            "Already voted (>1) or not registered (<2)"
-        );
-
-        bool[] memory votedFor = new bool[](candidateList.length);
 
         voteTime[msg.sender] = block.timestamp; // --> NEUTRAL_REGISTRARS < voteTime[msg.sender]
         emit VoteCast(msg.sender);
@@ -279,59 +281,87 @@ contract Formation is SharedStorage {
                 _candidateId < candidateList.length,
                 "Wrong candidate index"
             );
-            require(!votedFor[_candidateId], "Repetitive candidate index");
-            votedFor[_candidateId] = true;
+            uint256 _bit = 1 << (_candidateId % 256);
+            uint256 _approved = approvals[msg.sender][_candidateId / 256];
+            require(_approved & _bit == 0, "Repetitive candidate index");
+            approvals[msg.sender][_candidateId / 256] = _approved | _bit;
             candidateInfo[candidateList[_candidateId]].voteCount++;
-            // voter2Candidates[msg.sender].push(_candidateId);
         }
     }
 
     event VoteCast(address indexed voter);
 
-    function getElectionResults() external returns (address[] memory) {
-        if (membersElected) {
-            return candidateList;
-        }
+    /**
+     * @notice Count the votes of the next `maxCandidates` candidates. Anyone may call this after the election,
+     * as many times as needed, until it returns true. The call that counts the last candidate elects the members.
+     * @dev Splitting the count keeps each transaction under the gas limit for any number of candidates.
+     * If a call runs out of gas, nothing is lost: call again with a smaller batch.
+     * @param maxCandidates Largest number of candidates to count in this transaction (e.g. 200)
+     * @return True once all votes are counted and the members are elected
+     */
+    function countVotes(uint256 maxCandidates) external returns (bool) {
+        require(!membersElected, "Votes already counted");
         require(getCurrentPhase() == Phase.Governance, "Call after election");
-        // Rank in memory: sorting in storage exceeds the gas limit of a transaction
-        address[] memory _list = candidateList;
-        address[] memory _ranked = new address[](_list.length);
-        uint256[] memory _votes = new uint256[](_list.length); // Vote count + 1, or 0 if already ranked
-        for (uint256 j = 0; j < _list.length; j++) {
-            _votes[j] = uint256(candidateInfo[_list[j]].voteCount) + 1;
-        }
+        require(maxCandidates > 0, "Empty batch");
 
-        for (uint8 i = 1; i <= N_MEMBERS; i++) {
-            uint256 _top = 0;
-            for (uint256 j = 1; j < _list.length; j++) {
-                // In case of a tie, the earliest registered candidate ranks first
-                if (_votes[j] > _votes[_top]) _top = j;
+        uint256 _total = candidateList.length;
+        uint256 _start = countedCandidates;
+        uint256 _end = maxCandidates < _total - _start
+            ? _start + maxCandidates
+            : _total;
+
+        uint256[N_MEMBERS] memory _ranking = ranking; // Rank in memory: storage writes cost far more
+        for (uint256 i = _start; i < _end; i++) {
+            address _candidate = candidateList[i];
+            // More votes rank first. In case of a tie, the earliest registered candidate ranks first
+            uint256 _entry = (uint256(candidateInfo[_candidate].voteCount) <<
+                240) |
+                (uint256(type(uint80).max - i) << 160) |
+                uint160(_candidate);
+            if (_entry < _ranking[N_MEMBERS - 1]) continue;
+
+            uint256 _rank = N_MEMBERS - 1;
+            while (_rank > 0 && _ranking[_rank - 1] < _entry) {
+                _ranking[_rank] = _ranking[_rank - 1];
+                _rank--;
             }
-
-            _ranked[i - 1] = _list[_top];
-            _votes[_top] = 0;
-            candidateInfo[_list[_top]].memberID = i;
+            _ranking[_rank] = _entry;
         }
+        ranking = _ranking;
+        countedCandidates = _end;
+        emit VotesCounted(_end, _total);
 
-        // Candidates who were not elected follow, in registration order
-        uint256 _next = N_MEMBERS;
-        for (uint256 j = 0; j < _list.length; j++) {
-            if (_votes[j] > 0) _ranked[_next++] = _list[j];
+        if (_end < _total) return false;
+
+        for (uint8 i = 0; i < N_MEMBERS; i++) {
+            candidateInfo[_memberAt(i)].memberID = i + 1;
         }
-
-        candidateList = _ranked;
         membersElected = true;
 
-        leaderAddress = candidateList[0]; // = candidateList[candidateList.length - 1] ; Highest voted candidate
+        leaderAddress = _memberAt(0); // Highest voted candidate
         LeaderId = 1;
-
         candidateInfo[leaderAddress].leaderAt = block.timestamp;
 
-        emit ElectionResults(candidateList, leaderAddress);
-        return candidateList;
+        emit ElectionResults(getElectionResults(), leaderAddress);
+        return true;
     }
 
-    event ElectionResults(address[] indexed candidateList, address firstLeader);
+    event VotesCounted(uint256 countedCandidates, uint256 totalCandidates);
+    event ElectionResults(address[N_MEMBERS] members, address firstLeader);
+
+    /// @notice The elected members, from the most to the fewest votes. Member IDs are the positions + 1.
+    function getElectionResults()
+        public
+        view
+        returns (address[N_MEMBERS] memory members)
+    {
+        require(membersElected, "Votes not counted yet");
+        for (uint256 i = 0; i < N_MEMBERS; i++) members[i] = _memberAt(i);
+    }
+
+    function _memberAt(uint256 position) private view returns (address) {
+        return address(uint160(ranking[position])); // The lowest 160 bits
+    }
 
     function changeLeader() external {
         require(membersElected, "No leader yet");
@@ -342,7 +372,7 @@ contract Formation is SharedStorage {
         );
 
         require(LeaderId < N_MEMBERS, "Every member has led");
-        leaderAddress = candidateList[LeaderId]; // Member LeaderId + 1, as the list starts at 0
+        leaderAddress = _memberAt(LeaderId); // Member LeaderId + 1, as positions start at 0
         LeaderId++;
 
         candidateInfo[leaderAddress].leaderAt = block.timestamp;
