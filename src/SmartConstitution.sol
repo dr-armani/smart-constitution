@@ -27,8 +27,8 @@ struct Candidate {
     uint16 voteCount;
     uint8 memberID; // 0 if not elected, Member Index if one of the 100 members
     uint256 leaderAt; // 0 if never led, otherwise the week number they led
-    uint16 activeProposal; // 0 if no active proposal, otherwise proposalId
-    uint16 submittedDraft; // 0 if not submitted a draft, otherwise draftlId
+    uint32 activeProposal; // 0 if no active proposal, otherwise proposalId
+    uint16 submittedDraft; // 0 if not submitted a draft, otherwise draftId
 }
 
 struct Payment {
@@ -40,7 +40,7 @@ struct Payment {
 struct Proposal {
     address proposer;
     string provisions;
-    uint256 executedAt;
+    uint256 ratifiedAt; // 0 if not ratified. Payments are made separately, by executePayment
     bool withdrawn;
     uint8 yesVotes;
     Payment[] payments;
@@ -49,11 +49,12 @@ struct Proposal {
 contract SharedStorage {
     uint16 public constant RANDOM_VOTERS = 1200;
     uint256 public constant CAMPAIGN_DURATION = 2 weeks;
+    uint256 public constant ELECTION_DURATION = 1 days;
     uint8 public constant N_MEMBERS = 100;
     uint256 public RegistrationEnd;
     uint256 public electionEnd;
     uint256 public referendumEnd;
-    uint16 public addedVoterCount;
+    uint16 public addedVoterCount; // Voters verified by at least 2 neutral registrars
     address[] public candidateList;
     mapping(address => Candidate) public candidateInfo;
 
@@ -68,9 +69,9 @@ contract SharedStorage {
             return Phase.Registration;
         } else if (RegistrationEnd == 0) {
             RegistrationEnd = block.timestamp;
-            electionEnd = RegistrationEnd + CAMPAIGN_DURATION + 1 days;
+            electionEnd = RegistrationEnd + CAMPAIGN_DURATION + ELECTION_DURATION;
             return Phase.Campaigning;
-        } else if (block.timestamp < electionEnd - 1) return Phase.Campaigning;
+        } else if (block.timestamp < electionEnd - ELECTION_DURATION) return Phase.Campaigning;
         else if (block.timestamp < electionEnd) return Phase.Election;
         else if (referendumEnd == 0) return Phase.Governance;
         else if (block.timestamp < referendumEnd) return Phase.Referendum;
@@ -81,6 +82,7 @@ contract SharedStorage {
 
 contract Formation is SharedStorage {
     uint8 public constant NEUTRAL_REGISTRARS = 3;
+    uint8 public constant REQUIRED_AGENTS = 2; // Neutral registrars needed to verify a voter
     uint256 public constant LEAD_PERIOD = 2 weeks;
     uint256 public constant REG_FEE = 1 ether / 1000;
     uint16 private constant VOTER_BATCH = 10;
@@ -89,9 +91,13 @@ contract Formation is SharedStorage {
     mapping(address => bool) public isAgent;
 
     mapping(bytes32 => mapping(address => bool)) private agentVoterHash; // Each Agent Verifies Each Voter Hash
-    mapping(address => uint256) public voteTime; // 0:not registered, 1:registered, >1:voted at timestamp
+    mapping(address => mapping(address => bool)) private agentVoterAddress; // Each Agent Registers Each Address Once
+    mapping(address => uint256) public voteTime; // 0:not registered, 1-3:number of registrars, >3:voted at timestamp
 
     bool public membersElected = false;
+    uint256 public countedCandidates; // Candidates whose votes are counted so far
+    // Top candidates so far, best first: votes (16 bits) | inverted registration order (80 bits) | address (160 bits)
+    uint256[N_MEMBERS] private ranking;
 
     address public leaderAddress;
     uint256 public LeaderId; // Member number of the Current Leader
@@ -152,15 +158,19 @@ contract Formation is SharedStorage {
 
         // Enable voting for all addresses
         for (uint8 i = 0; i < VOTER_BATCH; i++) {
-            require(voterAddresses[i] != address(0), "Invalid address");
+            address _voter = voterAddresses[i];
+            require(_voter != address(0), "Invalid address");
             require(
-                voteTime[voterAddresses[i]] < NEUTRAL_REGISTRARS,
-                "Already registered thrice. Registrar ERROR!"
+                !agentVoterAddress[_voter][msg.sender],
+                "Already registered this address"
             );
-            voteTime[voterAddresses[i]]++;
-        }
+            agentVoterAddress[_voter][msg.sender] = true;
+            voteTime[_voter]++;
 
-        addedVoterCount += VOTER_BATCH;
+            // Count each voter once, when the second registrar confirms the address
+            if (voteTime[_voter] == REQUIRED_AGENTS) addedVoterCount++;
+        }
+        require(addedVoterCount <= RANDOM_VOTERS, "Too many voters");
 
         emit VoterAdded(voterAddresses, addedVoterCount);
     }
@@ -210,7 +220,7 @@ contract Formation is SharedStorage {
             bytes(_website).length > 0 && bytes(_website).length <= 1000,
             "Invalid website"
         );
-        require(msg.sender != address(0), "Invalid sender");
+        require(!isAgent[msg.sender], "Registrars cannot be candidates");
         if (msg.value >= REG_FEE) {
             payable(msg.sender).transfer(msg.value - REG_FEE);
         } else {
@@ -248,20 +258,19 @@ contract Formation is SharedStorage {
         return candidateInfo[candidateList[candidateID]];
     }
 
-    //mapping(address => uint256[]) private voter2Candidates;
+    mapping(address => mapping(uint256 => uint256)) private approvals; // voter => candidateId / 256 => bitmap
+
+    /**
+     * @notice Approve one or more candidates. Approvals are final, but a voter can add more until the election ends.
+     * @dev Each approval costs about 25,000 gas, so a ballot with more than about 500 candidates needs several calls.
+     * The cost depends on the length of the ballot, not on the number of registered candidates.
+     */
     function voteCandidates(uint256[] calldata _candidatesIds) external {
         require(getCurrentPhase() == Phase.Election, "Not in Election phase");
         require(
-            _candidatesIds.length <= candidateList.length,
-            "Invalid vote count"
+            voteTime[msg.sender] >= REQUIRED_AGENTS, // At least 2 neutral registrars should validate the voter address
+            "Not registered (<2)"
         );
-        require(
-            NEUTRAL_REGISTRARS < 2 * voteTime[msg.sender] && // At least 2 neutral registrars should validate the voter address
-                voteTime[msg.sender] <= NEUTRAL_REGISTRARS, // Not voted yet.
-            "Already voted (>1) or not registered (<2)"
-        );
-
-        bool[] memory votedFor = new bool[](candidateList.length);
 
         voteTime[msg.sender] = block.timestamp; // --> NEUTRAL_REGISTRARS < voteTime[msg.sender]
         emit VoteCast(msg.sender);
@@ -272,50 +281,87 @@ contract Formation is SharedStorage {
                 _candidateId < candidateList.length,
                 "Wrong candidate index"
             );
-            require(!votedFor[_candidateId], "Repetitive candidate index");
-            votedFor[_candidateId] = true;
+            uint256 _bit = 1 << (_candidateId % 256);
+            uint256 _approved = approvals[msg.sender][_candidateId / 256];
+            require(_approved & _bit == 0, "Repetitive candidate index");
+            approvals[msg.sender][_candidateId / 256] = _approved | _bit;
             candidateInfo[candidateList[_candidateId]].voteCount++;
-            // voter2Candidates[msg.sender].push(_candidateId);
         }
     }
 
     event VoteCast(address indexed voter);
 
-    function getElectionResults() external returns (address[] memory) {
-        if (membersElected) {
-            return candidateList;
-        }
-        require(block.timestamp > electionEnd, "Call after election");
-        //unchecked {
+    /**
+     * @notice Count the votes of the next `maxCandidates` candidates. Anyone may call this after the election,
+     * as many times as needed, until it returns true. The call that counts the last candidate elects the members.
+     * @dev Splitting the count keeps each transaction under the gas limit for any number of candidates.
+     * If a call runs out of gas, nothing is lost: call again with a smaller batch.
+     * @param maxCandidates Largest number of candidates to count in this transaction (e.g. 200)
+     * @return True once all votes are counted and the members are elected
+     */
+    function countVotes(uint256 maxCandidates) external returns (bool) {
+        require(!membersElected, "Votes already counted");
+        require(getCurrentPhase() == Phase.Governance, "Call after election");
+        require(maxCandidates > 0, "Empty batch");
 
-        for (uint8 i = 1; i <= N_MEMBERS; i++) {
-            for (uint256 j = candidateList.length - 1; i <= j; j--) {
-                if (
-                    candidateInfo[candidateList[j]].voteCount >
-                    candidateInfo[candidateList[j - 1]].voteCount
-                ) {
-                    (candidateList[j], candidateList[j - 1]) = (
-                        candidateList[j - 1],
-                        candidateList[j]
-                    );
-                }
+        uint256 _total = candidateList.length;
+        uint256 _start = countedCandidates;
+        uint256 _end = maxCandidates < _total - _start
+            ? _start + maxCandidates
+            : _total;
+
+        uint256[N_MEMBERS] memory _ranking = ranking; // Rank in memory: storage writes cost far more
+        for (uint256 i = _start; i < _end; i++) {
+            address _candidate = candidateList[i];
+            // More votes rank first. In case of a tie, the earliest registered candidate ranks first
+            uint256 _entry = (uint256(candidateInfo[_candidate].voteCount) <<
+                240) |
+                (uint256(type(uint80).max - i) << 160) |
+                uint160(_candidate);
+            if (_entry < _ranking[N_MEMBERS - 1]) continue;
+
+            uint256 _rank = N_MEMBERS - 1;
+            while (_rank > 0 && _ranking[_rank - 1] < _entry) {
+                _ranking[_rank] = _ranking[_rank - 1];
+                _rank--;
             }
-
-            candidateInfo[candidateList[i - 1]].memberID = i;
+            _ranking[_rank] = _entry;
         }
+        ranking = _ranking;
+        countedCandidates = _end;
+        emit VotesCounted(_end, _total);
 
+        if (_end < _total) return false;
+
+        for (uint8 i = 0; i < N_MEMBERS; i++) {
+            candidateInfo[_memberAt(i)].memberID = i + 1;
+        }
         membersElected = true;
 
-        leaderAddress = candidateList[0]; // = candidateList[candidateList.length - 1] ; Highest voted candidate
+        leaderAddress = _memberAt(0); // Highest voted candidate
         LeaderId = 1;
-
         candidateInfo[leaderAddress].leaderAt = block.timestamp;
 
-        emit ElectionResults(candidateList, leaderAddress);
-        return candidateList;
+        emit ElectionResults(getElectionResults(), leaderAddress);
+        return true;
     }
 
-    event ElectionResults(address[] indexed candidateList, address firstLeader);
+    event VotesCounted(uint256 countedCandidates, uint256 totalCandidates);
+    event ElectionResults(address[N_MEMBERS] members, address firstLeader);
+
+    /// @notice The elected members, from the most to the fewest votes. Member IDs are the positions + 1.
+    function getElectionResults()
+        public
+        view
+        returns (address[N_MEMBERS] memory members)
+    {
+        require(membersElected, "Votes not counted yet");
+        for (uint256 i = 0; i < N_MEMBERS; i++) members[i] = _memberAt(i);
+    }
+
+    function _memberAt(uint256 position) private view returns (address) {
+        return address(uint160(ranking[position])); // The lowest 160 bits
+    }
 
     function changeLeader() external {
         require(membersElected, "No leader yet");
@@ -325,8 +371,9 @@ contract Formation is SharedStorage {
             "Current leader's term not finished"
         );
 
+        require(LeaderId < N_MEMBERS, "Every member has led");
+        leaderAddress = _memberAt(LeaderId); // Member LeaderId + 1, as positions start at 0
         LeaderId++;
-        leaderAddress = candidateList[LeaderId];
 
         candidateInfo[leaderAddress].leaderAt = block.timestamp;
         emit LeadershipChanged(leaderAddress);
@@ -339,6 +386,7 @@ contract Governance is SharedStorage {
     uint8 public constant SUPER_MAJORITY = 60;
     Proposal[] public proposals;
     mapping(address => mapping(uint256 => bool)) public memberVoted;
+    mapping(uint256 => mapping(uint256 => bool)) public paymentMade; // proposalId => payment index => paid
 
     function proposeProposal(
         string calldata _provisions,
@@ -354,8 +402,8 @@ contract Governance is SharedStorage {
             "Has an active proposal"
         );
 
-        uint8 proposalId = uint8(proposals.length);
-        candidateInfo[msg.sender].activeProposal = proposalId;
+        uint256 proposalId = proposals.length;
+        candidateInfo[msg.sender].activeProposal = uint32(proposalId);
 
         proposals.push(); // Push empty proposal first
         Proposal storage newProposal = proposals[proposalId];
@@ -368,7 +416,7 @@ contract Governance is SharedStorage {
         }
 
         emit ProposalProposed(proposalId, msg.sender, _provisions);
-        return proposals.length;
+        return proposalId;
     }
 
     event ProposalProposed(
@@ -394,11 +442,10 @@ contract Governance is SharedStorage {
 
         emit ProposalVoted(proposalId, msg.sender);
 
-        if (proposal.yesVotes >= SUPER_MAJORITY && proposal.executedAt == 0) {
+        if (proposal.yesVotes >= SUPER_MAJORITY && proposal.ratifiedAt == 0) {
             emit ProposalPassed(proposalId);
-            proposal.executedAt = block.timestamp;
+            proposal.ratifiedAt = block.timestamp;
             candidateInfo[proposal.proposer].activeProposal = 0;
-            _executeProposal(proposalId);
         }
 
         return proposal.yesVotes;
@@ -414,7 +461,7 @@ contract Governance is SharedStorage {
             proposal.proposer == msg.sender,
             "Only the proposer can withdraw"
         );
-        require(proposal.executedAt == 0, "Already executed");
+        require(proposal.ratifiedAt == 0, "Already ratified");
         require(!proposal.withdrawn, "Already withdrawn");
 
         proposal.withdrawn = true;
@@ -424,12 +471,42 @@ contract Governance is SharedStorage {
 
     event ProposalWithdrawn(uint256 indexed proposalId);
 
-    function _executeProposal(uint256 proposalId) private {
+    /**
+     * @notice Make one payment of a ratified proposal. Anyone may call this. If it fails (e.g. the treasury is
+     * short or the recipient rejects it), it can be retried later, and the other payments are not affected.
+     * @param paymentIndex Position of the payment in getPayments(proposalId), starting at 0
+     */
+    function executePayment(uint256 proposalId, uint256 paymentIndex) external {
+        require(proposalId < proposals.length, "Invalid proposal ID");
         Proposal storage proposal = proposals[proposalId];
-        for (uint256 i; i < proposal.payments.length; i++) {
-            Payment memory payment = proposal.payments[i];
-            payable(payment.recipient).transfer(payment.amount);
-        }
+        require(proposal.ratifiedAt > 0, "Not ratified");
+        require(paymentIndex < proposal.payments.length, "Invalid payment");
+        require(!paymentMade[proposalId][paymentIndex], "Already paid");
+
+        uint256 amount = proposal.payments[paymentIndex].amount;
+        address recipient = proposal.payments[paymentIndex].recipient;
+        require(address(this).balance >= amount, "Insufficient treasury");
+
+        // Recorded before sending, so a recipient calling back cannot be paid twice. A failure below undoes it
+        paymentMade[proposalId][paymentIndex] = true;
+        (bool sent, ) = recipient.call{value: amount}("");
+        require(sent, "Payment rejected");
+
+        emit PaymentExecuted(proposalId, paymentIndex, recipient, amount);
+    }
+
+    event PaymentExecuted(
+        uint256 indexed proposalId,
+        uint256 paymentIndex,
+        address indexed recipient,
+        uint256 amount
+    );
+
+    function getPayments(
+        uint256 proposalId
+    ) external view returns (Payment[] memory) {
+        require(proposalId < proposals.length, "Invalid proposal ID");
+        return proposals[proposalId].payments;
     }
 
     // function getProposalInfo(
@@ -582,18 +659,19 @@ contract Referendum is SharedStorage {
         string constitutionText; // Full text of the constitution
         string implementationCode; // Optional computer implementation
         string[] submitterIdentities; // Names/pseudonyms/organizations/groups
-        bytes32 hashedOffChain; // Hash of above four fields
+        bytes32 hashedOffChain; // Hash of the first three fields
         string supportingMaterials; // IPFS hash for supporting files (PDF, video, etc.)
         uint256 submittedAt; // Time of submission
         uint256 voteCount; // Number of people voted for this draft
     }
-    ConstitutionDraft[] public constitutionDrafts;
+    ConstitutionDraft[] public constitutionDrafts; // Index 0 is reserved, so that ID 0 means "none"
 
     mapping(bytes32 => address[REQUIRED_REG]) public voterRegistrars; // The registrars for each voter hash
     mapping(address => uint256) public referendumVoteTime;
     // 0:not registered, 1:registered once, 2: registered twice, time:voted at timestamp
+    mapping(address => address) private firstRegistrar; // The first registrar of each voter address
 
-    uint32 public referendumVoterCount;
+    uint32 public referendumVoterCount; // Voters registered by 2 registrars
     uint256 public ratifiedConstitutionId;
 
     mapping(address => mapping(address => int8)) private memberRegistrar; // member => registrar => vote (-1, 0, 1)
@@ -609,7 +687,7 @@ contract Referendum is SharedStorage {
         string constitutionText; // Full text of the constitution (required)
         string implementationCode; // Computer implementation (optional)
         string[] submitterIdentities; // Names/pseudonyms/organizations/groups
-        bytes32 hashedOffChain; // Hash of above four fields (Instructions below)
+        bytes32 hashedOffChain; // Hash of the first three fields (Instructions below)
         string supportingMaterials; // IPFS hash for supporting files (PDF, video, etc.)
         uint256 submittedAt; // Time of submission (leave 0)
         uint256 voteCount; // Number of people voted for this draft (leave 0)
@@ -651,23 +729,23 @@ contract Referendum is SharedStorage {
         require(msg.value >= SUBMISSION_FEE, "Insufficient submission fee");
 
         bytes32 hashedOnChain = keccak256(
-            abi.encodePacked(
+            abi.encode(
                 draft.description,
-                draft.implementationCode,
-                draft.constitutionText
+                draft.constitutionText,
+                draft.implementationCode
             )
         );
 
         require(hashedOnChain == draft.hashedOffChain, "Incorrect Hash!"); 
 
-        candidateInfo[msg.sender].submittedDraft = uint16(constitutionDrafts.length); 
+        uint256 draftId = constitutionDrafts.length;
+        candidateInfo[msg.sender].submittedDraft = uint16(draftId);
 
-        constitutionDrafts.push(draft); 
+        draft.submittedAt = block.timestamp;
+        draft.voteCount = 0;
+        constitutionDrafts.push(draft);
 
-        constitutionDrafts[draftId].submittedAt = block.timestamp; 
-        constitutionDrafts[draftId].voteCount = 0; 
-
-        emit ConstitutionDraftSubmitted(constitutionDrafts.length, draft); 
+        emit ConstitutionDraftSubmitted(draftId, draft);
     }
 
     event ConstitutionDraftSubmitted(
@@ -728,7 +806,7 @@ contract Referendum is SharedStorage {
     }
 
     const hash = keccak256(defaultAbiCoder.encode(
-        ["string", "string", "string", "uint16", "uint8", "uint8", "uint8", "bool"],
+        ["string", "string", "string", "uint16", "uint8", "uint8", "bool"],
         [firstName, lastName, ssn, yearOfBirth, monthOfBirth, dayOfBirth, gender]
     ));
 
@@ -767,15 +845,21 @@ contract Referendum is SharedStorage {
 
         // Enable voting for all addresses
         for (uint8 i = 0; i < VOTER_BATCH; i++) {
-            require(voterAddresses[i] != address(0), "Invalid voter address");
+            address _voter = voterAddresses[i];
+            require(_voter != address(0), "Invalid voter address");
             require(
-                referendumVoteTime[voterAddresses[i]] < REQUIRED_REG,
+                referendumVoteTime[_voter] < REQUIRED_REG,
                 "Address already registered! REGISTRAR ERROR!"
             );
-            referendumVoteTime[voterAddresses[i]]++;
-        }
+            referendumVoteTime[_voter]++;
 
-        referendumVoterCount += VOTER_BATCH;
+            if (firstRegistrar[_voter] == address(0)) {
+                firstRegistrar[_voter] = msg.sender;
+            } else {
+                require(firstRegistrar[_voter] != msg.sender, "Same Registrar");
+                referendumVoterCount++; // Count each voter once
+            }
+        }
 
         emit VoterRegistered(voterAddresses, msg.sender, referendumVoterCount);
     }
@@ -803,7 +887,7 @@ contract Referendum is SharedStorage {
             electionEnd + GOV_LENGTH < block.timestamp,
             "Cannot start referendum yet"
         );
-        require(ratifiedConstitutionId == 0, "Already ratified");
+        require(referendumEnd == 0, "Referendum already started");
         require(constitutionDrafts.length > MIN_DRAFTS, "Not enough drafts");
         require(referendumVoterCount >= MIN_VOTERS, "Not enough voters");
         referendumEnd = block.timestamp + 1 days;
@@ -828,7 +912,10 @@ contract Referendum is SharedStorage {
 
         for (uint256 i = 0; i < _drafts.length; i++) {
             uint256 _draftId = _drafts[i];
-            require(_draftId < constitutionDrafts.length, "Invalid draft");
+            require(
+                _draftId > 0 && _draftId < constitutionDrafts.length,
+                "Invalid draft"
+            );
             require(!votedForDrafts[_draftId], "Repetitive draftId");
             votedForDrafts[_draftId] = true;
             constitutionDrafts[_draftId].voteCount++;
@@ -858,13 +945,14 @@ contract Referendum is SharedStorage {
         uint256 _winningDraftId;
         uint256 _maxVotes = 0;
 
-        for (uint256 i = 0; i < constitutionDrafts.length; i++) {
+        for (uint256 i = 1; i < constitutionDrafts.length; i++) {
             if (constitutionDrafts[i].voteCount > _maxVotes) {
                 _maxVotes = constitutionDrafts[i].voteCount;
                 _winningDraftId = i;
             }
         }
 
+        require(_winningDraftId > 0, "No votes cast");
         ratifiedConstitutionId = _winningDraftId;
 
         ConstitutionDraft memory _ratifiedConstitution = constitutionDrafts[
@@ -893,17 +981,23 @@ contract SmartConstitution is Formation, Governance, Referendum, Finance {
         string memory _interimConstitution
     ) {
         agents = _neutralAgents;
+        for (uint256 i = 0; i < NEUTRAL_REGISTRARS; i++) {
+            isAgent[_neutralAgents[i]] = true;
+        }
 
         startTime = block.timestamp;
         RegistrationEnd = startTime + 4 weeks;
-        electionEnd = RegistrationEnd + CAMPAIGN_DURATION + 1 days;
+        electionEnd = RegistrationEnd + CAMPAIGN_DURATION + ELECTION_DURATION;
 
         // proposals[0] is this Interim Constitution
         Proposal storage _proposal = proposals.push();
         _proposal.proposer = msg.sender;
         _proposal.provisions = _interimConstitution;
-        _proposal.executedAt = startTime;
+        _proposal.ratifiedAt = startTime;
         _proposal.withdrawn = false;
         _proposal.yesVotes = N_MEMBERS;
+
+        // constitutionDrafts[0] is reserved, as ID 0 means "none"
+        constitutionDrafts.push();
     }
 }
