@@ -27,6 +27,45 @@ contract SmartConstitutionHarness is SmartConstitution {
     }
 }
 
+/// @dev Rejects ETH until told otherwise.
+contract PickyRecipient {
+    bool public accepting;
+
+    function accept() external {
+        accepting = true;
+    }
+
+    receive() external payable {
+        require(accepting, "Rejected");
+    }
+}
+
+/// @dev On receiving ETH, tries to collect the same payment again and then the next one.
+contract ReentrantRecipient {
+    SmartConstitution immutable sc;
+    uint256 public proposalId;
+    bool public samePaidAgain;
+    bool public nextPaid;
+
+    constructor(SmartConstitution _sc) {
+        sc = _sc;
+    }
+
+    function target(uint256 id) external {
+        proposalId = id;
+    }
+
+    receive() external payable {
+        if (sc.paymentMade(proposalId, 1)) return; // Inside the nested payment
+        try sc.executePayment(proposalId, 0) {
+            samePaidAgain = true;
+        } catch {}
+        try sc.executePayment(proposalId, 1) {
+            nextPaid = true;
+        } catch {}
+    }
+}
+
 abstract contract BaseTest is Test {
     uint256 constant N_VOTERS = 1200;
     uint256 constant N_CANDIDATES = 200;
@@ -265,10 +304,12 @@ contract FormationTest is BaseTest {
         vote(0, 0, 3);
 
         uint256[] memory ids = new uint256[](1);
-        ids[0] = 2;
-        vm.prank(voter(0));
-        vm.expectRevert("Repetitive candidate index");
-        sc.voteCandidates(ids);
+        for (uint256 k = 0; k < 3; k++) {
+            ids[0] = k;
+            vm.prank(voter(0));
+            vm.expectRevert("Repetitive candidate index");
+            sc.voteCandidates(ids);
+        }
 
         ids = new uint256[](2);
         (ids[0], ids[1]) = (7, 7);
@@ -577,21 +618,136 @@ contract GovernanceTest is BaseTest {
         }
     }
 
-    function test_PaymentExecutesAtSixtyVotes() public {
+    function ratifyPayments(
+        Payment[] memory payments
+    ) internal returns (uint256 id) {
+        id = propose(candidate(0), payments);
+        approve(id, 0, 60);
+    }
+
+    function onePayment(
+        address recipient,
+        uint256 amount
+    ) internal pure returns (Payment[] memory payments) {
+        payments = new Payment[](1);
+        payments[0] = Payment(amount, recipient, "Services");
+    }
+
+    function ratifiedAt(uint256 id) internal view returns (uint256 time) {
+        (, , time, , ) = sc.proposals(id);
+    }
+
+    function test_RatifiedAtSixtyVotesAndPaidOnce() public {
         vm.deal(address(sc), 10 ether);
         address recipient = address(0xCAFE);
-        Payment[] memory payments = new Payment[](1);
-        payments[0] = Payment(3 ether, recipient, "Services");
-
-        uint256 id = propose(candidate(0), payments);
+        uint256 id = propose(candidate(0), onePayment(recipient, 3 ether));
         assertEq(id, 1);
         approve(id, 0, 59);
-        assertEq(recipient.balance, 0);
+        assertEq(ratifiedAt(id), 0);
+        vm.expectRevert("Not ratified");
+        sc.executePayment(id, 0);
+
         approve(id, 59, 60);
-        assertEq(recipient.balance, 3 ether);
-        approve(id, 60, 61);
-        assertEq(recipient.balance, 3 ether); // Paid once
+        assertEq(ratifiedAt(id), vm.getBlockTimestamp());
         assertEq(activeProposal(candidate(0)), 0);
+        assertEq(recipient.balance, 0);
+
+        sc.executePayment(id, 0);
+        assertEq(recipient.balance, 3 ether);
+        assertTrue(sc.paymentMade(id, 0));
+        vm.expectRevert("Already paid");
+        sc.executePayment(id, 0);
+
+        // A later vote does not ratify again
+        uint256 time = vm.getBlockTimestamp();
+        vm.warp(time + 1 days);
+        approve(id, 60, 61);
+        assertEq(ratifiedAt(id), time);
+        vm.expectRevert("Already paid");
+        sc.executePayment(id, 0);
+        assertEq(address(sc).balance, 7 ether);
+    }
+
+    function test_ShortTreasuryDoesNotBlockRatification() public {
+        vm.deal(address(sc), 1 ether);
+        address recipient = address(0xCAFE);
+        uint256 id = ratifyPayments(onePayment(recipient, 3 ether));
+        assertGt(ratifiedAt(id), 0);
+
+        vm.expectRevert("Insufficient treasury");
+        sc.executePayment(id, 0);
+        assertFalse(sc.paymentMade(id, 0));
+
+        sc.lend{value: 2 ether}();
+        sc.executePayment(id, 0);
+        assertEq(recipient.balance, 3 ether);
+    }
+
+    function test_RejectingRecipientBlocksNeitherRatificationNorOthers() public {
+        vm.deal(address(sc), 10 ether);
+        PickyRecipient picky = new PickyRecipient();
+        Payment[] memory payments = new Payment[](2);
+        payments[0] = Payment(1 ether, address(picky), "Rejected at first");
+        payments[1] = Payment(2 ether, address(0xCAFE), "Accepted");
+        uint256 id = ratifyPayments(payments);
+        assertGt(ratifiedAt(id), 0);
+
+        vm.expectRevert("Payment rejected");
+        sc.executePayment(id, 0);
+        assertFalse(sc.paymentMade(id, 0));
+        sc.executePayment(id, 1);
+        assertEq(address(0xCAFE).balance, 2 ether);
+
+        picky.accept();
+        sc.executePayment(id, 0);
+        assertEq(address(picky).balance, 1 ether);
+        assertEq(address(sc).balance, 7 ether);
+    }
+
+    function test_ReentrantRecipientIsPaidOncePerPayment() public {
+        vm.deal(address(sc), 10 ether);
+        ReentrantRecipient attacker = new ReentrantRecipient(sc);
+        Payment[] memory payments = new Payment[](2);
+        payments[0] = Payment(1 ether, address(attacker), "First");
+        payments[1] = Payment(2 ether, address(attacker), "Second");
+        uint256 id = ratifyPayments(payments);
+        attacker.target(id);
+
+        sc.executePayment(id, 0);
+        assertFalse(attacker.samePaidAgain());
+        assertTrue(attacker.nextPaid()); // Its own approved payment, so this is allowed
+        assertEq(address(attacker).balance, 3 ether);
+        assertEq(address(sc).balance, 7 ether);
+        vm.expectRevert("Already paid");
+        sc.executePayment(id, 1);
+    }
+
+    function test_InvalidPaymentsRejected() public {
+        uint256 id = ratifyPayments(onePayment(address(0xCAFE), 0));
+        assertEq(sc.getPayments(id).length, 1);
+        assertEq(sc.getPayments(id)[0].recipient, address(0xCAFE));
+        vm.expectRevert("Invalid payment");
+        sc.executePayment(id, 1);
+        vm.expectRevert("Invalid payment");
+        sc.executePayment(0, 0); // The Interim Constitution has no payments
+        vm.expectRevert("Invalid proposal ID");
+        sc.executePayment(id + 1, 0);
+    }
+
+    function test_WithdrawnProposalIsNeverPaid() public {
+        vm.deal(address(sc), 10 ether);
+        uint256 id = propose(candidate(0), onePayment(address(0xCAFE), 1 ether));
+        vm.prank(candidate(0));
+        sc.withdrawProposal(id);
+        vm.expectRevert("Not ratified");
+        sc.executePayment(id, 0);
+    }
+
+    function test_RatifiedProposalCannotBeWithdrawn() public {
+        uint256 id = ratifyPayments(noPayments);
+        vm.prank(candidate(0));
+        vm.expectRevert("Already ratified");
+        sc.withdrawProposal(id);
     }
 
     function test_OneActiveProposalPerMember() public {

@@ -293,6 +293,15 @@ forge test
 
 The contract must be compiled with `viaIR` enabled (set in `foundry.toml` and `compiler_config.json`) to stay under the 24,576-byte contract size limit.
 
+### Steps That Need Separate Transactions
+
+Anyone may send these transactions:
+
+- **Counting the election votes:** after the election, call `countVotes(200)` until `membersElected()` is true. Then `getElectionResults()` returns the 100 Members in order of votes.
+- **Paying for a ratified Proposal:** call `executePayment(proposalId, paymentIndex)` once for each payment in `getPayments(proposalId)`. A failed payment can be retried.
+
+A voter who approves more than about 500 candidates needs to split them across several `voteCandidates` calls.
+
 ---
 
 ## Core Governance Parameters

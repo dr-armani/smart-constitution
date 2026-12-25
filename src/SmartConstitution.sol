@@ -40,7 +40,7 @@ struct Payment {
 struct Proposal {
     address proposer;
     string provisions;
-    uint256 executedAt;
+    uint256 ratifiedAt; // 0 if not ratified. Payments are made separately, by executePayment
     bool withdrawn;
     uint8 yesVotes;
     Payment[] payments;
@@ -386,6 +386,7 @@ contract Governance is SharedStorage {
     uint8 public constant SUPER_MAJORITY = 60;
     Proposal[] public proposals;
     mapping(address => mapping(uint256 => bool)) public memberVoted;
+    mapping(uint256 => mapping(uint256 => bool)) public paymentMade; // proposalId => payment index => paid
 
     function proposeProposal(
         string calldata _provisions,
@@ -441,11 +442,10 @@ contract Governance is SharedStorage {
 
         emit ProposalVoted(proposalId, msg.sender);
 
-        if (proposal.yesVotes >= SUPER_MAJORITY && proposal.executedAt == 0) {
+        if (proposal.yesVotes >= SUPER_MAJORITY && proposal.ratifiedAt == 0) {
             emit ProposalPassed(proposalId);
-            proposal.executedAt = block.timestamp;
+            proposal.ratifiedAt = block.timestamp;
             candidateInfo[proposal.proposer].activeProposal = 0;
-            _executeProposal(proposalId);
         }
 
         return proposal.yesVotes;
@@ -461,7 +461,7 @@ contract Governance is SharedStorage {
             proposal.proposer == msg.sender,
             "Only the proposer can withdraw"
         );
-        require(proposal.executedAt == 0, "Already executed");
+        require(proposal.ratifiedAt == 0, "Already ratified");
         require(!proposal.withdrawn, "Already withdrawn");
 
         proposal.withdrawn = true;
@@ -471,12 +471,42 @@ contract Governance is SharedStorage {
 
     event ProposalWithdrawn(uint256 indexed proposalId);
 
-    function _executeProposal(uint256 proposalId) private {
+    /**
+     * @notice Make one payment of a ratified proposal. Anyone may call this. If it fails (e.g. the treasury is
+     * short or the recipient rejects it), it can be retried later, and the other payments are not affected.
+     * @param paymentIndex Position of the payment in getPayments(proposalId), starting at 0
+     */
+    function executePayment(uint256 proposalId, uint256 paymentIndex) external {
+        require(proposalId < proposals.length, "Invalid proposal ID");
         Proposal storage proposal = proposals[proposalId];
-        for (uint256 i; i < proposal.payments.length; i++) {
-            Payment memory payment = proposal.payments[i];
-            payable(payment.recipient).transfer(payment.amount);
-        }
+        require(proposal.ratifiedAt > 0, "Not ratified");
+        require(paymentIndex < proposal.payments.length, "Invalid payment");
+        require(!paymentMade[proposalId][paymentIndex], "Already paid");
+
+        uint256 amount = proposal.payments[paymentIndex].amount;
+        address recipient = proposal.payments[paymentIndex].recipient;
+        require(address(this).balance >= amount, "Insufficient treasury");
+
+        // Recorded before sending, so a recipient calling back cannot be paid twice. A failure below undoes it
+        paymentMade[proposalId][paymentIndex] = true;
+        (bool sent, ) = recipient.call{value: amount}("");
+        require(sent, "Payment rejected");
+
+        emit PaymentExecuted(proposalId, paymentIndex, recipient, amount);
+    }
+
+    event PaymentExecuted(
+        uint256 indexed proposalId,
+        uint256 paymentIndex,
+        address indexed recipient,
+        uint256 amount
+    );
+
+    function getPayments(
+        uint256 proposalId
+    ) external view returns (Payment[] memory) {
+        require(proposalId < proposals.length, "Invalid proposal ID");
+        return proposals[proposalId].payments;
     }
 
     // function getProposalInfo(
@@ -963,7 +993,7 @@ contract SmartConstitution is Formation, Governance, Referendum, Finance {
         Proposal storage _proposal = proposals.push();
         _proposal.proposer = msg.sender;
         _proposal.provisions = _interimConstitution;
-        _proposal.executedAt = startTime;
+        _proposal.ratifiedAt = startTime;
         _proposal.withdrawn = false;
         _proposal.yesVotes = N_MEMBERS;
 
