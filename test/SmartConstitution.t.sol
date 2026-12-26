@@ -17,12 +17,13 @@ contract SmartConstitutionHarness is SmartConstitution {
     }
 
     function setVoteCount(address who, uint16 count) external {
-        candidateInfo[who].voteCount = count;
+        candidateInfo[electionTerm][who].voteCount = count;
     }
 
     function setCandidateCount(uint256 count) external {
+        address[] storage list = candidateList[electionTerm];
         assembly {
-            sstore(candidateList.slot, count)
+            sstore(list.slot, count)
         }
     }
 }
@@ -62,6 +63,27 @@ contract ReentrantRecipient {
         } catch {}
         try sc.executePayment(proposalId, 1) {
             nextPaid = true;
+        } catch {}
+    }
+}
+
+/// @dev On receiving ETH, tries to withdraw its loan again.
+contract ReentrantLender {
+    SmartConstitution immutable sc;
+    bool public paidAgain;
+
+    constructor(SmartConstitution _sc) payable {
+        sc = _sc;
+        _sc.lend{value: msg.value}();
+    }
+
+    function withdraw() external {
+        sc.withdrawLoan(type(uint256).max);
+    }
+
+    receive() external payable {
+        try sc.withdrawLoan(1 ether) {
+            paidAgain = true;
         } catch {}
     }
 }
@@ -176,15 +198,15 @@ abstract contract BaseTest is Test {
     }
 
     function voteCount(address who) internal view returns (uint16 count) {
-        (, , , , count, , , , ) = sc.candidateInfo(who);
+        (, , , , count, , , , ) = sc.candidateInfo(sc.electionTerm(), who);
     }
 
     function memberID(address who) internal view returns (uint8 id) {
-        (, , , , , id, , , ) = sc.candidateInfo(who);
+        (, , , , , id, , , ) = sc.candidateInfo(sc.governingTerm(), who);
     }
 
     function activeProposal(address who) internal view returns (uint256 id) {
-        (, , , , , , , id, ) = sc.candidateInfo(who);
+        (, , , , , , , id, ) = sc.candidateInfo(sc.governingTerm(), who);
     }
 
     function assertPhase(Phase expected) internal {
@@ -590,7 +612,7 @@ contract VoteCountTest is BaseTest {
         countAllVotes(COUNT_BATCH);
         assertEq(sc.leaderAddress(), candidate(150));
         for (uint256 k = 0; k < N_CANDIDATES; k++) {
-            assertEq(sc.candidateList(k), candidate(k));
+            assertEq(sc.candidateList(1, k), candidate(k));
         }
     }
 }
@@ -634,7 +656,12 @@ contract GovernanceTest is BaseTest {
     }
 
     function ratifiedAt(uint256 id) internal view returns (uint256 time) {
-        (, , time, , ) = sc.proposals(id);
+        (, , time, , , ) = sc.proposals(id);
+    }
+
+    function pay(uint256 id, uint256 index) internal {
+        vm.prank(candidate(0));
+        sc.executePayment(id, index);
     }
 
     function test_RatifiedAtSixtyVotesAndPaidOnce() public {
@@ -645,18 +672,18 @@ contract GovernanceTest is BaseTest {
         approve(id, 0, 59);
         assertEq(ratifiedAt(id), 0);
         vm.expectRevert("Not ratified");
-        sc.executePayment(id, 0);
+        pay(id, 0);
 
         approve(id, 59, 60);
         assertEq(ratifiedAt(id), vm.getBlockTimestamp());
         assertEq(activeProposal(candidate(0)), 0);
         assertEq(recipient.balance, 0);
 
-        sc.executePayment(id, 0);
+        pay(id, 0);
         assertEq(recipient.balance, 3 ether);
         assertTrue(sc.paymentMade(id, 0));
         vm.expectRevert("Already paid");
-        sc.executePayment(id, 0);
+        pay(id, 0);
 
         // A later vote does not ratify again
         uint256 time = vm.getBlockTimestamp();
@@ -664,7 +691,7 @@ contract GovernanceTest is BaseTest {
         approve(id, 60, 61);
         assertEq(ratifiedAt(id), time);
         vm.expectRevert("Already paid");
-        sc.executePayment(id, 0);
+        pay(id, 0);
         assertEq(address(sc).balance, 7 ether);
     }
 
@@ -675,11 +702,11 @@ contract GovernanceTest is BaseTest {
         assertGt(ratifiedAt(id), 0);
 
         vm.expectRevert("Insufficient treasury");
-        sc.executePayment(id, 0);
+        pay(id, 0);
         assertFalse(sc.paymentMade(id, 0));
 
         sc.lend{value: 2 ether}();
-        sc.executePayment(id, 0);
+        pay(id, 0);
         assertEq(recipient.balance, 3 ether);
     }
 
@@ -693,33 +720,57 @@ contract GovernanceTest is BaseTest {
         assertGt(ratifiedAt(id), 0);
 
         vm.expectRevert("Payment rejected");
-        sc.executePayment(id, 0);
+        pay(id, 0);
         assertFalse(sc.paymentMade(id, 0));
-        sc.executePayment(id, 1);
+        pay(id, 1);
         assertEq(address(0xCAFE).balance, 2 ether);
 
         picky.accept();
-        sc.executePayment(id, 0);
+        pay(id, 0);
         assertEq(address(picky).balance, 1 ether);
         assertEq(address(sc).balance, 7 ether);
     }
 
-    function test_ReentrantRecipientIsPaidOncePerPayment() public {
+    /// @dev The recipient is a member, so it is allowed to call executePayment itself.
+    function test_ReentrantMemberIsPaidOncePerPayment() public {
         vm.deal(address(sc), 10 ether);
-        ReentrantRecipient attacker = new ReentrantRecipient(sc);
+        address member = candidate(5);
+        vm.deal(member, 0);
+        vm.etch(member, address(new ReentrantRecipient(sc)).code);
+        ReentrantRecipient attacker = ReentrantRecipient(payable(member));
         Payment[] memory payments = new Payment[](2);
-        payments[0] = Payment(1 ether, address(attacker), "First");
-        payments[1] = Payment(2 ether, address(attacker), "Second");
+        payments[0] = Payment(1 ether, member, "First");
+        payments[1] = Payment(2 ether, member, "Second");
         uint256 id = ratifyPayments(payments);
         attacker.target(id);
 
-        sc.executePayment(id, 0);
+        pay(id, 0);
         assertFalse(attacker.samePaidAgain());
         assertTrue(attacker.nextPaid()); // Its own approved payment, so this is allowed
-        assertEq(address(attacker).balance, 3 ether);
+        assertEq(member.balance, 3 ether);
         assertEq(address(sc).balance, 7 ether);
         vm.expectRevert("Already paid");
-        sc.executePayment(id, 1);
+        pay(id, 1);
+    }
+
+    function test_OnlyMembersChooseTheOrderOfPayments() public {
+        vm.deal(address(sc), 3 ether);
+        address outsider = address(0xCAFE);
+        uint256 first = ratifyPayments(onePayment(outsider, 2 ether));
+        uint256 second = ratifyPayments(onePayment(address(0xF00D), 2 ether));
+
+        vm.prank(outsider);
+        vm.expectRevert("Only members can pay");
+        sc.executePayment(first, 0);
+        vm.prank(candidate(150)); // Not elected
+        vm.expectRevert("Only members can pay");
+        sc.executePayment(first, 0);
+
+        vm.prank(candidate(99));
+        sc.executePayment(second, 0);
+        assertEq(address(0xF00D).balance, 2 ether);
+        vm.expectRevert("Insufficient treasury");
+        pay(first, 0);
     }
 
     function test_InvalidPaymentsRejected() public {
@@ -727,11 +778,11 @@ contract GovernanceTest is BaseTest {
         assertEq(sc.getPayments(id).length, 1);
         assertEq(sc.getPayments(id)[0].recipient, address(0xCAFE));
         vm.expectRevert("Invalid payment");
-        sc.executePayment(id, 1);
+        pay(id, 1);
         vm.expectRevert("Invalid payment");
-        sc.executePayment(0, 0); // The Interim Constitution has no payments
+        pay(0, 0); // The Interim Constitution has no payments
         vm.expectRevert("Invalid proposal ID");
-        sc.executePayment(id + 1, 0);
+        pay(id + 1, 0);
     }
 
     function test_WithdrawnProposalIsNeverPaid() public {
@@ -740,7 +791,7 @@ contract GovernanceTest is BaseTest {
         vm.prank(candidate(0));
         sc.withdrawProposal(id);
         vm.expectRevert("Not ratified");
-        sc.executePayment(id, 0);
+        pay(id, 0);
     }
 
     function test_RatifiedProposalCannotBeWithdrawn() public {
@@ -769,7 +820,7 @@ contract GovernanceTest is BaseTest {
             sc.withdrawProposal(id);
         }
         // The Interim Constitution is proposal 0 and must stay untouched
-        (address proposer, string memory provisions, , , ) = sc.proposals(0);
+        (address proposer, string memory provisions, , , , ) = sc.proposals(0);
         assertEq(proposer, address(this));
         assertEq(provisions, INTERIM);
     }
@@ -805,9 +856,112 @@ contract FinanceTest is BaseTest {
             assertEq(sc.currentRate(), vm.sort(rates)[50]);
         }
     }
+
+    address constant LENDER = address(0x1E4D);
+
+    function setRate(uint256 rate) internal {
+        for (uint256 k = 0; k < 100; k++) {
+            vm.prank(candidate(k));
+            sc.proposeRate(rate);
+        }
+        assertEq(sc.currentRate(), rate);
+    }
+
+    function lend(uint256 amount) internal {
+        vm.deal(LENDER, amount);
+        vm.prank(LENDER);
+        sc.lend{value: amount}();
+    }
+
+    function balance() internal returns (uint256) {
+        vm.prank(LENDER);
+        return sc.getBalance();
+    }
+
+    function withdraw(uint256 amount) internal {
+        vm.prank(LENDER);
+        sc.withdrawLoan(amount);
+    }
+
+    function skipDays(uint256 n) internal {
+        vm.warp(vm.getBlockTimestamp() + n * 1 days);
+    }
+
+    function test_LoanEarnsTheCurrentRate() public {
+        setRate(1000); // 10% a year
+        lend(100 ether);
+        assertEq(balance(), 100 ether);
+        skipDays(365);
+        assertEq(balance(), 110 ether);
+
+        setRate(500); // Applies from now on, not to the past
+        assertEq(balance(), 110 ether);
+        skipDays(73);
+        assertEq(balance(), 111 ether); // Simple interest: 100 * 5% * 0.2 years
+    }
+
+    function test_SecondLoanDoesNotEarnPastInterest() public {
+        setRate(1000);
+        lend(100 ether);
+        skipDays(365);
+        lend(100 ether);
+        assertEq(balance(), 210 ether);
+        skipDays(365);
+        assertEq(balance(), 230 ether); // Interest does not earn interest
+    }
+
+    function test_WithdrawPaysInterestThenPrincipal() public {
+        vm.deal(address(sc), 50 ether);
+        setRate(1000);
+        lend(100 ether);
+        skipDays(365);
+        withdraw(4 ether); // Interest only, so the full principal keeps earning
+        assertEq(LENDER.balance, 4 ether);
+        assertEq(balance(), 106 ether);
+        skipDays(365);
+        assertEq(balance(), 116 ether);
+
+        withdraw(66 ether); // 16 interest and 50 principal
+        assertEq(balance(), 50 ether);
+        skipDays(365);
+        assertEq(balance(), 55 ether);
+        withdraw(type(uint256).max);
+        assertEq(LENDER.balance, 125 ether);
+        assertEq(balance(), 0);
+        (int256 amount, , ) = sc.LenderTxns(LENDER, 3);
+        assertEq(amount, -55 ether);
+
+        vm.expectRevert("Nothing to withdraw");
+        withdraw(type(uint256).max);
+        vm.expectRevert("Amount > balance");
+        withdraw(1);
+    }
+
+    function test_WithdrawCanBeRetriedWhenTreasuryIsShort() public {
+        setRate(1000);
+        vm.deal(address(sc), 0);
+        lend(100 ether);
+        skipDays(365);
+        vm.expectRevert("Insufficient treasury");
+        withdraw(type(uint256).max);
+        assertEq(balance(), 110 ether);
+
+        vm.deal(address(sc), 110 ether);
+        withdraw(type(uint256).max);
+        assertEq(LENDER.balance, 110 ether);
+    }
+
+    function test_ReentrantLenderIsPaidOnce() public {
+        vm.deal(address(sc), 10 ether);
+        ReentrantLender lender = new ReentrantLender{value: 3 ether}(sc);
+        lender.withdraw();
+        assertFalse(lender.paidAgain());
+        assertEq(address(lender).balance, 3 ether);
+        assertEq(address(sc).balance, 10 ether);
+    }
 }
 
-contract ReferendumTest is BaseTest {
+abstract contract ReferendumBase is BaseTest {
     address constant REG_1 = address(0xB1);
     address constant REG_2 = address(0xB2);
 
@@ -877,7 +1031,9 @@ contract ReferendumTest is BaseTest {
         vm.prank(citizen(citizenId));
         sc.voteInReferendum(ids);
     }
+}
 
+contract ReferendumTest is ReferendumBase {
     function test_FirstSubmitterCannotSubmitTwice() public {
         submitDrafts(1);
         vm.prank(candidate(0));
@@ -891,6 +1047,55 @@ contract ReferendumTest is BaseTest {
             .constitutionDrafts(1);
         assertEq(description, "Draft");
         assertEq(submittedAt, vm.getBlockTimestamp());
+    }
+
+    /// @dev README iii.4: drafts are accepted within ten weeks of formation.
+    function test_DraftsAcceptedForTenWeeksOnly() public {
+        vm.warp(sc.electionEnd() + 10 weeks);
+        submitDrafts(1);
+        vm.warp(sc.electionEnd() + 10 weeks + 1);
+        vm.prank(candidate(1));
+        vm.expectRevert("Draft period ended");
+        sc.submitDraft(draftOf("Late"));
+    }
+
+    /// @dev The last ten of the 1,000,000 voters are registered by two registrars.
+    function test_ReferendumStartsAtExactlyOneMillionVoters() public {
+        submitDrafts(10);
+        sc.setReferendumVoterCount(sc.MIN_VOTERS() - 10);
+        vm.warp(sc.electionEnd() + sc.GOV_LENGTH() + 1);
+        registerCitizens(REG_1, 0);
+        vm.expectRevert("Not enough voters");
+        sc.startReferendum();
+        registerCitizens(REG_2, 0);
+        assertEq(sc.referendumVoterCount(), 1_000_000);
+        sc.startReferendum();
+        assertPhase(Phase.Referendum);
+    }
+
+    /// @dev Full scale: 1,000,000 citizens are each registered by two registrars. Takes about 20 seconds.
+    function test_OneMillionCitizensCanBeRegistered() public {
+        vm.pauseGasMetering(); // About 95 billion gas in total, in 200,000 transactions
+        submitDrafts(10);
+        address[10] memory addrs;
+        bytes32[10] memory hashes;
+        for (uint256 b = 0; b < 100_000; b++) {
+            for (uint256 i = 0; i < 10; i++) {
+                addrs[i] = citizen(b * 10 + i);
+                hashes[i] = keccak256(abi.encode(b, i));
+            }
+            vm.prank(REG_1);
+            sc.registerVoterBatch(addrs, hashes);
+            vm.prank(REG_2);
+            sc.registerVoterBatch(addrs, hashes);
+        }
+        assertEq(sc.referendumVoterCount(), 1_000_000);
+        vm.warp(sc.electionEnd() + sc.GOV_LENGTH() + 1);
+        sc.startReferendum();
+        voteDraft(999_999, 1);
+        vm.warp(vm.getBlockTimestamp() + 1 days + 1);
+        sc.getReferendumResults();
+        assertEq(sc.ratifiedConstitutionId(), 1);
     }
 
     function test_WrongDraftHashRejected() public {
@@ -962,5 +1167,283 @@ contract ReferendumTest is BaseTest {
         vm.warp(vm.getBlockTimestamp() + 2 days);
         vm.expectRevert("No votes cast");
         sc.getReferendumResults();
+    }
+}
+
+/// @dev README iv: failure and replacement of the TG.
+contract ReplacementTest is ReferendumBase {
+    address[3] newAgents = [address(0xC1), address(0xC2), address(0xC3)];
+
+    function newVoter(uint256 k) internal pure returns (address) {
+        return voter(10_000 + k);
+    }
+
+    function replace() internal {
+        vm.warp(sc.electionEnd() + 24 weeks + 1);
+        sc.replaceGovernment(newAgents); // This test contract deployed sc, so it is the coalition
+    }
+
+    /// @dev Candidates 100..299 register, so 100 former losers and 100 new people.
+    function registerSecondElection() internal {
+        for (uint256 k = 100; k < 300; k++) registerCandidate(candidate(k));
+        for (uint256 a = 0; a < 2; a++) {
+            for (uint256 b = 0; b < N_VOTERS / 10; b++) {
+                (
+                    address[10] memory addrs,
+                    Formation.Demographic[10] memory demos
+                ) = voterBatch(b);
+                for (uint256 i = 0; i < 10; i++) addrs[i] = newVoter(b * 10 + i);
+                vm.prank(newAgents[a]);
+                sc.addVoter(addrs, demos);
+            }
+        }
+    }
+
+    /// @dev Candidate 299 wins, then 298. The other members are candidates 100..197.
+    function electSecondTG() internal {
+        registerSecondElection();
+        vm.warp(sc.electionEnd() - 1 hours);
+        uint256[] memory ids = new uint256[](2);
+        (ids[0], ids[1]) = (199, 198);
+        vm.prank(newVoter(0));
+        sc.voteCandidates(ids);
+        ids = new uint256[](1);
+        ids[0] = 199;
+        vm.prank(newVoter(1));
+        sc.voteCandidates(ids);
+        vm.warp(sc.electionEnd() + 1);
+        countAllVotes(COUNT_BATCH);
+    }
+
+    function test_OnlyCoalitionReplacesAndOnlyAfter24Weeks() public {
+        vm.warp(sc.electionEnd() + 24 weeks);
+        vm.expectRevert("TG still has time");
+        sc.replaceGovernment(newAgents);
+
+        vm.warp(sc.electionEnd() + 24 weeks + 1);
+        vm.prank(candidate(0));
+        vm.expectRevert("Only the coalition");
+        sc.replaceGovernment(newAgents);
+
+        sc.replaceGovernment(newAgents);
+        assertPhase(Phase.Registration);
+        assertEq(sc.electionTerm(), 2);
+        vm.expectRevert("Election or referendum in progress");
+        sc.replaceGovernment(newAgents);
+    }
+
+    function test_RegistrarsMustBeNew() public {
+        vm.warp(sc.electionEnd() + 24 weeks + 1);
+        address[3] memory bad = newAgents;
+        bad[1] = agents[0];
+        vm.expectRevert("Not a new registrar");
+        sc.replaceGovernment(bad);
+        bad[1] = newAgents[0];
+        vm.expectRevert("Not a new registrar");
+        sc.replaceGovernment(bad);
+
+        sc.replaceGovernment(newAgents);
+        assertTrue(sc.isAgent(newAgents[0]));
+        assertFalse(sc.isAgent(agents[0]));
+        vm.expectRevert("Not an agent");
+        addVoterBatch(agents[0], 0);
+    }
+
+    function test_VotersMustBeNew() public {
+        replace();
+        vm.expectRevert("Selected for an earlier election");
+        addVoterBatch(newAgents[0], 0);
+
+        registerSecondElection();
+        vm.warp(sc.electionEnd() - 1 hours);
+        vm.prank(voter(500)); // Eligible in the first election, and did not vote
+        vm.expectRevert("Not registered (<2)");
+        sc.voteCandidates(new uint256[](1));
+    }
+
+    function test_OldTGStaysUntilTheNewOneIsElected() public {
+        replace();
+        registerSecondElection();
+        vm.warp(sc.electionEnd() + 1);
+
+        assertFalse(sc.membersElected());
+        assertEq(sc.leaderAddress(), candidate(0));
+        sc.changeLeader();
+        assertEq(sc.leaderAddress(), candidate(1));
+        vm.prank(candidate(0));
+        sc.proposeProposal("Still in office", new Payment[](0));
+        vm.prank(candidate(150)); // Only a candidate in both elections so far
+        vm.expectRevert("Only members can propose proposals");
+        sc.proposeProposal("Not yet", new Payment[](0));
+
+        sc.countVotes(199);
+        assertEq(memberID(candidate(0)), 1);
+        sc.countVotes(1);
+        assertEq(memberID(candidate(0)), 0);
+        assertEq(memberID(candidate(100)), 1);
+        assertEq(sc.getElectionResults()[0], candidate(100));
+        vm.prank(candidate(0));
+        vm.expectRevert("Only members can propose proposals");
+        sc.proposeProposal("Dissolved", new Payment[](0));
+    }
+
+    function test_OldTGCannotSubmitDraftsOrStartReferendumDuringReelection() public {
+        submitDrafts(10);
+        sc.setReferendumVoterCount(sc.MIN_VOTERS());
+        replace();
+        // Registration is extended for longer than the ten-week draft period
+        vm.warp(sc.electionEnd() + 30 weeks);
+        assertPhase(Phase.Registration);
+        vm.expectRevert("Wrong phase");
+        sc.startReferendum();
+        vm.prank(candidate(20));
+        vm.expectRevert("Wrong phase");
+        sc.submitDraft(draftOf("Draft"));
+    }
+
+    function test_PendingProposalsLapseAndRatifiedPaymentsRemain() public {
+        vm.deal(address(sc), 5 ether);
+        Payment[] memory payments = new Payment[](1);
+        payments[0] = Payment(5 ether, address(0xCAFE), "Services");
+        vm.prank(candidate(0));
+        uint256 ratified = sc.proposeProposal("Ratified", payments);
+        vm.prank(candidate(1));
+        uint256 pending = sc.proposeProposal("Pending", payments);
+        for (uint256 k = 0; k < 60; k++) {
+            vm.startPrank(candidate(k));
+            sc.voteForProposal(ratified);
+            if (k < 59) sc.voteForProposal(pending);
+            vm.stopPrank();
+        }
+        replace();
+        electSecondTG();
+
+        vm.prank(candidate(299));
+        vm.expectRevert("Proposal lapsed");
+        sc.voteForProposal(pending);
+        vm.prank(candidate(0));
+        vm.expectRevert("Only members can pay");
+        sc.executePayment(ratified, 0);
+        vm.prank(candidate(299));
+        sc.executePayment(ratified, 0);
+        assertEq(address(0xCAFE).balance, 5 ether);
+    }
+
+    /// @dev Candidate 0 wins both elections.
+    function test_ReelectedMemberStartsAfreshButCannotLeadAgain() public {
+        vm.prank(candidate(0));
+        uint256 old = sc.proposeProposal("Old", new Payment[](0));
+        replace();
+        registerCandidate(candidate(0));
+        registerSecondElection();
+        vm.warp(sc.electionEnd() - 1 hours);
+        vm.prank(newVoter(0));
+        sc.voteCandidates(new uint256[](1));
+        vm.warp(sc.electionEnd() + 1);
+        countAllVotes(COUNT_BATCH);
+
+        assertEq(memberID(candidate(0)), 1);
+        assertEq(sc.leaderAddress(), candidate(100)); // README i.13: nobody leads more than once
+        assertEq(sc.LeaderId(), 2);
+
+        // Withdrawing the lapsed proposal does not allow two active ones
+        vm.startPrank(candidate(0));
+        uint256 id = sc.proposeProposal("New", new Payment[](0));
+        sc.withdrawProposal(old);
+        assertEq(activeProposal(candidate(0)), id);
+        vm.expectRevert("Has an active proposal");
+        sc.proposeProposal("Second", new Payment[](0));
+        vm.stopPrank();
+    }
+
+    function test_RateStaysUntilHalfOfTheNewMembersVote() public {
+        for (uint256 k = 0; k < 100; k++) {
+            vm.prank(candidate(k));
+            sc.proposeRate(1000);
+        }
+        replace();
+        electSecondTG();
+        for (uint256 k = 100; k < 150; k++) {
+            assertEq(sc.currentRate(), 1000);
+            vm.prank(candidate(k));
+            sc.proposeRate(300);
+        }
+        assertEq(sc.currentRate(), 300);
+    }
+
+    /// @dev Drafts, registrars and the referendum start over. Verified citizens stay registered and can vote again.
+    function holdSecondReferendum() internal {
+        for (uint256 k = 100; k < 110; k++) {
+            vm.prank(candidate(k));
+            sc.submitDraft(draftOf("Second"));
+        }
+        address[10] memory addrs;
+        bytes32[10] memory hashes;
+        vm.prank(REG_1);
+        vm.expectRevert("Not enough approval");
+        sc.registerVoterBatch(addrs, hashes);
+
+        vm.warp(sc.electionEnd() + sc.GOV_LENGTH() + 1);
+        sc.startReferendum();
+        uint256[] memory ids = new uint256[](1);
+        ids[0] = 1;
+        vm.prank(citizen(0));
+        vm.expectRevert("Invalid draft"); // Draft of the replaced TG
+        sc.voteInReferendum(ids);
+
+        voteDraft(0, 13);
+        ids[0] = 14;
+        vm.prank(citizen(0));
+        vm.expectRevert("Voted or Not registered");
+        sc.voteInReferendum(ids);
+        vm.warp(vm.getBlockTimestamp() + 1 days + 1);
+        (uint256 winner, ) = sc.getReferendumResults();
+        assertEq(winner, 13);
+        assertEq(sc.ratifiedConstitutionId(), 13);
+    }
+
+    /// @dev README iv.5
+    function test_NewTGHoldsTheReferendumIfNoneWasHeld() public {
+        submitDrafts(10);
+        registerCitizens(REG_1, 0);
+        registerCitizens(REG_2, 0);
+        sc.setReferendumVoterCount(sc.MIN_VOTERS());
+        replace();
+        electSecondTG();
+        assertEq(sc.firstDraftId(), 11);
+        vm.warp(sc.electionEnd() + sc.GOV_LENGTH() + 1);
+        vm.expectRevert("Not enough drafts"); // Those of the replaced TG do not count
+        sc.startReferendum();
+        vm.warp(sc.electionEnd() + 1);
+        holdSecondReferendum();
+    }
+
+    /// @dev README iv.6
+    function test_NewReferendumSupersedesTheOldResult() public {
+        openReferendum();
+        voteDraft(0, 1);
+        voteDraft(1, 1);
+        vm.warp(vm.getBlockTimestamp() + 1 hours);
+        vm.expectRevert("Election or referendum in progress");
+        sc.replaceGovernment(newAgents);
+
+        // Nobody asked for the result before the replacement, and it is still recorded
+        replace();
+        assertEq(sc.ratifiedConstitutionId(), 1);
+        electSecondTG();
+        assertEq(sc.ratifiedConstitutionId(), 1);
+        vm.expectRevert("Call after Referendum");
+        sc.getReferendumResults();
+        holdSecondReferendum();
+    }
+
+    function test_TGCanBeReplacedRepeatedly() public {
+        replace();
+        electSecondTG();
+        newAgents = [address(0xD1), address(0xD2), address(0xD3)];
+        replace();
+        assertEq(sc.electionTerm(), 3);
+        assertEq(sc.governingTerm(), 2);
+        assertPhase(Phase.Registration);
     }
 }

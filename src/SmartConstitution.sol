@@ -44,6 +44,7 @@ struct Proposal {
     bool withdrawn;
     uint8 yesVotes;
     Payment[] payments;
+    uint256 term; // The TG that considers this proposal. It lapses if that TG is replaced before ratifying it
 }
 
 contract SharedStorage {
@@ -55,13 +56,15 @@ contract SharedStorage {
     uint256 public electionEnd;
     uint256 public referendumEnd;
     uint16 public addedVoterCount; // Voters verified by at least 2 neutral registrars
-    address[] public candidateList;
-    mapping(address => Candidate) public candidateInfo;
+    uint256 public electionTerm; // The latest election: 1 for the first TG, 2 for its replacement, ...
+    uint256 public governingTerm; // The election that formed the current TG, or 0 before the first TG
+    mapping(uint256 => address[]) public candidateList; // electionTerm => candidates
+    mapping(uint256 => mapping(address => Candidate)) public candidateInfo; // electionTerm => address => candidate
 
     function getCurrentPhase() public returns (Phase) {
         if (block.timestamp < RegistrationEnd) return Phase.Registration;
         else if (
-            candidateList.length < 2 * N_MEMBERS ||
+            candidateList[electionTerm].length < 2 * N_MEMBERS ||
             addedVoterCount < RANDOM_VOTERS
         ) {
             RegistrationEnd = 0;
@@ -76,35 +79,84 @@ contract SharedStorage {
         else if (referendumEnd == 0) return Phase.Governance;
         else if (block.timestamp < referendumEnd) return Phase.Referendum;
         else return Phase.Ratification;
-        // else return Phase.Restart
+    }
+
+    /// @dev The current TG member with this address, or an empty record
+    function _member(address who) internal view returns (Candidate storage) {
+        return candidateInfo[governingTerm][who];
+    }
+
+    function _isMember(address who) internal view returns (bool) {
+        return _member(who).memberID > 0;
+    }
+
+    function _send(address recipient, uint256 amount) internal {
+        require(address(this).balance >= amount, "Insufficient treasury");
+        (bool sent, ) = recipient.call{value: amount}("");
+        require(sent, "Payment rejected");
     }
 }
 
 contract Formation is SharedStorage {
     uint8 public constant NEUTRAL_REGISTRARS = 3;
     uint8 public constant REQUIRED_AGENTS = 2; // Neutral registrars needed to verify a voter
+    uint256 public constant REGISTRATION_DURATION = 4 weeks;
     uint256 public constant LEAD_PERIOD = 2 weeks;
     uint256 public constant REG_FEE = 1 ether / 1000;
     uint16 private constant VOTER_BATCH = 10;
 
     address[NEUTRAL_REGISTRARS] public agents;
-    mapping(address => bool) public isAgent;
+    mapping(address => uint256) private agentTerm; // The election each registrar was appointed for
 
     mapping(bytes32 => mapping(address => bool)) private agentVoterHash; // Each Agent Verifies Each Voter Hash
     mapping(address => mapping(address => bool)) private agentVoterAddress; // Each Agent Registers Each Address Once
     mapping(address => uint256) public voteTime; // 0:not registered, 1-3:number of registrars, >3:voted at timestamp
 
-    bool public membersElected = false;
-    uint256 public countedCandidates; // Candidates whose votes are counted so far
+    mapping(address => uint256) private voterTerm; // The election each voter was selected for
+
+    uint256 public countedCandidates; // Candidates whose votes are counted so far in the latest election
     // Top candidates so far, best first: votes (16 bits) | inverted registration order (80 bits) | address (160 bits)
-    uint256[N_MEMBERS] private ranking;
+    mapping(uint256 => uint256[N_MEMBERS]) private ranking; // electionTerm => top candidates
 
     address public leaderAddress;
     uint256 public LeaderId; // Member number of the Current Leader
+    mapping(address => bool) private hasLed; // No person may lead more than once, even in different TGs
     struct Demographic {
         uint16 birthYear;
         uint8 birthMonth;
         bool gender;
+    }
+
+    /// @dev Opens the registration for a new election, with three registrars who never served before
+    function _startElection(
+        address[NEUTRAL_REGISTRARS] memory _agents
+    ) internal {
+        electionTerm++;
+        for (uint256 i = 0; i < NEUTRAL_REGISTRARS; i++) {
+            require(_agents[i] != address(0), "Invalid address");
+            require(agentTerm[_agents[i]] == 0, "Not a new registrar");
+            agentTerm[_agents[i]] = electionTerm;
+        }
+        agents = _agents;
+        addedVoterCount = 0;
+        countedCandidates = 0;
+        RegistrationEnd = block.timestamp + REGISTRATION_DURATION;
+        electionEnd = RegistrationEnd + CAMPAIGN_DURATION + ELECTION_DURATION;
+        emit ElectionStarted(electionTerm, _agents);
+    }
+
+    event ElectionStarted(
+        uint256 indexed electionTerm,
+        address[NEUTRAL_REGISTRARS] registrars
+    );
+
+    function isAgent(address who) public view returns (bool) {
+        return agentTerm[who] == electionTerm;
+    }
+
+    /// @notice True once the votes of the latest election are counted and its members have taken over
+    function membersElected() public view returns (bool) {
+        return governingTerm == electionTerm;
     }
 
     /**
@@ -117,7 +169,7 @@ contract Formation is SharedStorage {
         address[VOTER_BATCH] calldata voterAddresses, // 10 voters' addresses in a random order
         Demographic[VOTER_BATCH] calldata voterDemos // 10 voters' demographics in a random order
     ) external {
-        require(isAgent[msg.sender], "Not an agent");
+        require(isAgent(msg.sender), "Not an agent");
         require(
             getCurrentPhase() == Phase.Registration,
             "Registration period ended."
@@ -165,6 +217,11 @@ contract Formation is SharedStorage {
                 "Already registered this address"
             );
             agentVoterAddress[_voter][msg.sender] = true;
+            if (voterTerm[_voter] == 0) voterTerm[_voter] = electionTerm;
+            require(
+                voterTerm[_voter] == electionTerm,
+                "Selected for an earlier election"
+            );
             voteTime[_voter]++;
 
             // Count each voter once, when the second registrar confirms the address
@@ -220,7 +277,7 @@ contract Formation is SharedStorage {
             bytes(_website).length > 0 && bytes(_website).length <= 1000,
             "Invalid website"
         );
-        require(!isAgent[msg.sender], "Registrars cannot be candidates");
+        require(!isAgent(msg.sender), "Registrars cannot be candidates");
         if (msg.value >= REG_FEE) {
             payable(msg.sender).transfer(msg.value - REG_FEE);
         } else {
@@ -231,16 +288,16 @@ contract Formation is SharedStorage {
             "Registration period ended"
         );
         require(
-            candidateInfo[msg.sender].registeredAt == 0,
+            candidateInfo[electionTerm][msg.sender].registeredAt == 0,
             "Already registered"
         );
-        Candidate storage candidate = candidateInfo[msg.sender];
+        Candidate storage candidate = candidateInfo[electionTerm][msg.sender];
         candidate.fullName = _fullName;
         candidate.bio = _bio;
         candidate.website = _website;
         candidate.registeredAt = block.timestamp;
 
-        candidateList.push(msg.sender);
+        candidateList[electionTerm].push(msg.sender);
         emit CandidateRegistered(msg.sender, _fullName, _bio, _website);
     }
 
@@ -254,8 +311,9 @@ contract Formation is SharedStorage {
     function getCandidateInfo(
         uint256 candidateID
     ) external view returns (Candidate memory) {
-        require(candidateID < candidateList.length, "Invalid Candidate ID");
-        return candidateInfo[candidateList[candidateID]];
+        address[] storage _list = candidateList[electionTerm];
+        require(candidateID < _list.length, "Invalid Candidate ID");
+        return candidateInfo[electionTerm][_list[candidateID]];
     }
 
     mapping(address => mapping(uint256 => uint256)) private approvals; // voter => candidateId / 256 => bitmap
@@ -268,24 +326,27 @@ contract Formation is SharedStorage {
     function voteCandidates(uint256[] calldata _candidatesIds) external {
         require(getCurrentPhase() == Phase.Election, "Not in Election phase");
         require(
-            voteTime[msg.sender] >= REQUIRED_AGENTS, // At least 2 neutral registrars should validate the voter address
+            voterTerm[msg.sender] == electionTerm &&
+                voteTime[msg.sender] >= REQUIRED_AGENTS, // At least 2 neutral registrars should validate the voter address
             "Not registered (<2)"
         );
 
         voteTime[msg.sender] = block.timestamp; // --> NEUTRAL_REGISTRARS < voteTime[msg.sender]
         emit VoteCast(msg.sender);
 
+        uint256 _term = electionTerm;
+        address[] storage _list = candidateList[_term];
         for (uint256 i = 0; i < _candidatesIds.length; i++) {
             uint256 _candidateId = _candidatesIds[i];
             require(
-                _candidateId < candidateList.length,
+                _candidateId < _list.length,
                 "Wrong candidate index"
             );
             uint256 _bit = 1 << (_candidateId % 256);
             uint256 _approved = approvals[msg.sender][_candidateId / 256];
             require(_approved & _bit == 0, "Repetitive candidate index");
             approvals[msg.sender][_candidateId / 256] = _approved | _bit;
-            candidateInfo[candidateList[_candidateId]].voteCount++;
+            candidateInfo[_term][_list[_candidateId]].voteCount++;
         }
     }
 
@@ -300,22 +361,25 @@ contract Formation is SharedStorage {
      * @return True once all votes are counted and the members are elected
      */
     function countVotes(uint256 maxCandidates) external returns (bool) {
-        require(!membersElected, "Votes already counted");
+        require(!membersElected(), "Votes already counted");
         require(getCurrentPhase() == Phase.Governance, "Call after election");
         require(maxCandidates > 0, "Empty batch");
 
-        uint256 _total = candidateList.length;
+        uint256 _term = electionTerm;
+        address[] storage _list = candidateList[_term];
+        uint256 _total = _list.length;
         uint256 _start = countedCandidates;
         uint256 _end = maxCandidates < _total - _start
             ? _start + maxCandidates
             : _total;
 
-        uint256[N_MEMBERS] memory _ranking = ranking; // Rank in memory: storage writes cost far more
+        uint256[N_MEMBERS] memory _ranking = ranking[_term]; // Rank in memory: storage writes cost far more
         for (uint256 i = _start; i < _end; i++) {
-            address _candidate = candidateList[i];
+            address _candidate = _list[i];
             // More votes rank first. In case of a tie, the earliest registered candidate ranks first
-            uint256 _entry = (uint256(candidateInfo[_candidate].voteCount) <<
-                240) |
+            uint256 _entry = (uint256(
+                candidateInfo[_term][_candidate].voteCount
+            ) << 240) |
                 (uint256(type(uint80).max - i) << 160) |
                 uint160(_candidate);
             if (_entry < _ranking[N_MEMBERS - 1]) continue;
@@ -327,20 +391,20 @@ contract Formation is SharedStorage {
             }
             _ranking[_rank] = _entry;
         }
-        ranking = _ranking;
+        ranking[_term] = _ranking;
         countedCandidates = _end;
         emit VotesCounted(_end, _total);
 
         if (_end < _total) return false;
 
+        governingTerm = _term; // From here on, the new members replace the previous TG, if any
         for (uint8 i = 0; i < N_MEMBERS; i++) {
-            candidateInfo[_memberAt(i)].memberID = i + 1;
+            _member(_memberAt(i)).memberID = i + 1;
         }
-        membersElected = true;
 
-        leaderAddress = _memberAt(0); // Highest voted candidate
-        LeaderId = 1;
-        candidateInfo[leaderAddress].leaderAt = block.timestamp;
+        LeaderId = 0;
+        leaderAddress = address(0);
+        _nextLeader(); // Highest voted member
 
         emit ElectionResults(getElectionResults(), leaderAddress);
         return true;
@@ -349,34 +413,42 @@ contract Formation is SharedStorage {
     event VotesCounted(uint256 countedCandidates, uint256 totalCandidates);
     event ElectionResults(address[N_MEMBERS] members, address firstLeader);
 
-    /// @notice The elected members, from the most to the fewest votes. Member IDs are the positions + 1.
+    /// @notice The members of the current TG, from the most to the fewest votes. Member IDs are the positions + 1.
     function getElectionResults()
         public
         view
         returns (address[N_MEMBERS] memory members)
     {
-        require(membersElected, "Votes not counted yet");
+        require(governingTerm > 0, "Votes not counted yet");
         for (uint256 i = 0; i < N_MEMBERS; i++) members[i] = _memberAt(i);
     }
 
     function _memberAt(uint256 position) private view returns (address) {
-        return address(uint160(ranking[position])); // The lowest 160 bits
+        return address(uint160(ranking[governingTerm][position])); // The lowest 160 bits
     }
 
     function changeLeader() external {
-        require(membersElected, "No leader yet");
+        require(leaderAddress != address(0), "No leader yet");
         require(
-            block.timestamp >=
-                candidateInfo[leaderAddress].leaderAt + LEAD_PERIOD,
+            block.timestamp >= _member(leaderAddress).leaderAt + LEAD_PERIOD,
             "Current leader's term not finished"
         );
-
-        require(LeaderId < N_MEMBERS, "Every member has led");
-        leaderAddress = _memberAt(LeaderId); // Member LeaderId + 1, as positions start at 0
-        LeaderId++;
-
-        candidateInfo[leaderAddress].leaderAt = block.timestamp;
+        require(_nextLeader(), "Every member has led");
         emit LeadershipChanged(leaderAddress);
+    }
+
+    /// @dev Moves to the next member who has never led. Returns false if there is none
+    function _nextLeader() private returns (bool) {
+        for (uint256 i = LeaderId; i < N_MEMBERS; i++) {
+            address _next = _memberAt(i);
+            if (hasLed[_next]) continue;
+            hasLed[_next] = true;
+            leaderAddress = _next;
+            LeaderId = i + 1; // Member IDs start at 1
+            _member(_next).leaderAt = block.timestamp;
+            return true;
+        }
+        return false;
     }
 
     event LeadershipChanged(address indexed newLeader);
@@ -394,21 +466,22 @@ contract Governance is SharedStorage {
     ) external returns (uint256) {
         require(bytes(_provisions).length > 0, "Provisions required");
         require(
-            candidateInfo[msg.sender].memberID > 0,
+            _isMember(msg.sender),
             "Only members can propose proposals"
         );
         require(
-            candidateInfo[msg.sender].activeProposal == 0,
+            _member(msg.sender).activeProposal == 0,
             "Has an active proposal"
         );
 
         uint256 proposalId = proposals.length;
-        candidateInfo[msg.sender].activeProposal = uint32(proposalId);
+        _member(msg.sender).activeProposal = uint32(proposalId);
 
         proposals.push(); // Push empty proposal first
         Proposal storage newProposal = proposals[proposalId];
 
         newProposal.proposer = msg.sender;
+        newProposal.term = governingTerm;
         newProposal.provisions = _provisions;
         // Copy payments array
         for (uint256 i = 0; i < _payments.length; i++) {
@@ -427,13 +500,14 @@ contract Governance is SharedStorage {
 
     function voteForProposal(uint256 proposalId) external returns (uint8) {
         require(
-            candidateInfo[msg.sender].memberID > 0,
+            _isMember(msg.sender),
             "Only members can vote"
         );
         require(proposalId < proposals.length, "Invalid proposal ID");
 
         Proposal storage proposal = proposals[proposalId];
         require(!proposal.withdrawn, "Proposal withdrawn");
+        require(proposal.term == governingTerm, "Proposal lapsed");
 
         require(!memberVoted[msg.sender][proposalId], "Already voted");
         memberVoted[msg.sender][proposalId] = true;
@@ -445,7 +519,7 @@ contract Governance is SharedStorage {
         if (proposal.yesVotes >= SUPER_MAJORITY && proposal.ratifiedAt == 0) {
             emit ProposalPassed(proposalId);
             proposal.ratifiedAt = block.timestamp;
-            candidateInfo[proposal.proposer].activeProposal = 0;
+            _member(proposal.proposer).activeProposal = 0;
         }
 
         return proposal.yesVotes;
@@ -465,18 +539,20 @@ contract Governance is SharedStorage {
         require(!proposal.withdrawn, "Already withdrawn");
 
         proposal.withdrawn = true;
-        candidateInfo[msg.sender].activeProposal = 0;
+        candidateInfo[proposal.term][msg.sender].activeProposal = 0;
         emit ProposalWithdrawn(proposalId);
     }
 
     event ProposalWithdrawn(uint256 indexed proposalId);
 
     /**
-     * @notice Make one payment of a ratified proposal. Anyone may call this. If it fails (e.g. the treasury is
-     * short or the recipient rejects it), it can be retried later, and the other payments are not affected.
+     * @notice Make one payment of a ratified proposal. Any member may call this, and so choose the order of the
+     * payments if the treasury cannot cover them all. If it fails (e.g. the treasury is short or the recipient
+     * rejects it), it can be retried later, and the other payments are not affected.
      * @param paymentIndex Position of the payment in getPayments(proposalId), starting at 0
      */
     function executePayment(uint256 proposalId, uint256 paymentIndex) external {
+        require(_isMember(msg.sender), "Only members can pay");
         require(proposalId < proposals.length, "Invalid proposal ID");
         Proposal storage proposal = proposals[proposalId];
         require(proposal.ratifiedAt > 0, "Not ratified");
@@ -485,12 +561,10 @@ contract Governance is SharedStorage {
 
         uint256 amount = proposal.payments[paymentIndex].amount;
         address recipient = proposal.payments[paymentIndex].recipient;
-        require(address(this).balance >= amount, "Insufficient treasury");
 
         // Recorded before sending, so a recipient calling back cannot be paid twice. A failure below undoes it
         paymentMade[proposalId][paymentIndex] = true;
-        (bool sent, ) = recipient.call{value: amount}("");
-        require(sent, "Payment rejected");
+        _send(recipient, amount);
 
         emit PaymentExecuted(proposalId, paymentIndex, recipient, amount);
     }
@@ -538,9 +612,19 @@ contract Finance is SharedStorage {
         address member;
         uint256 rate;
     }
-    MemberRate[N_MEMBERS] public sortedRates;
-    mapping(address => uint8) public memberRank;
-    uint8 public noRates = N_MEMBERS;
+    // Each TG votes on the rate anew: governingTerm => ...
+    mapping(uint256 => MemberRate[N_MEMBERS]) public sortedRates;
+    mapping(uint256 => mapping(address => uint8)) public memberRank;
+    mapping(uint256 => uint8) public rateVotes; // Members who have proposed a rate
+
+    struct Loan {
+        uint256 principal;
+        uint256 interest; // Interest earned until the last transaction. It does not earn interest itself
+        uint256 rateSum; // Value of _rateSum() at the last transaction
+    }
+    mapping(address => Loan) private loans;
+    uint256 private pastRateSum; // Sum of (rate * seconds) until the last rate change
+    uint256 private rateChangedAt;
 
     // function treasuryReserve() public view returns (uint256) {
     //     return address(this).balance;
@@ -548,29 +632,32 @@ contract Finance is SharedStorage {
 
     function proposeRate(uint256 newRate) external returns (uint8 newRank) {
         require(
-            candidateInfo[msg.sender].memberID > 0,
+            _isMember(msg.sender),
             "Only members can propose"
         );
         require(newRate <= 5000, "Rate > 50%"); // Max 50% APR in basis points
 
+        MemberRate[N_MEMBERS] storage rates = sortedRates[governingTerm];
+        mapping(address => uint8) storage ranks = memberRank[governingTerm];
+        uint8 noRates = N_MEMBERS - rateVotes[governingTerm];
         uint256 oldRate;
-        uint8 oldRank = memberRank[msg.sender];
+        uint8 oldRank = ranks[msg.sender];
         uint8 rank;
 
         if (oldRank == 0 && noRates > 0) {
-            // sortedRates[0].member != msg.sender
-            noRates--;
+            // rates[0].member != msg.sender
+            rateVotes[governingTerm]++;
             oldRate = 0;
-            rank = noRates;
+            rank = noRates - 1;
         } else {
-            oldRate = sortedRates[oldRank].rate;
+            oldRate = rates[oldRank].rate;
             rank = oldRank;
         }
 
         if (newRate == oldRate) {
             if (newRate == 0) {
-                sortedRates[rank].member = msg.sender;
-                memberRank[msg.sender] = rank;
+                rates[rank].member = msg.sender;
+                ranks[msg.sender] = rank;
                 return rank;
             } else return oldRank;
         }
@@ -578,30 +665,35 @@ contract Finance is SharedStorage {
         if (newRate > oldRate) {
             // Push rates down
             while (
-                rank < N_MEMBERS - 1 && newRate > sortedRates[rank + 1].rate
+                rank < N_MEMBERS - 1 && newRate > rates[rank + 1].rate
             ) {
-                sortedRates[rank] = sortedRates[rank + 1];
-                memberRank[sortedRates[rank].member] = rank;
+                rates[rank] = rates[rank + 1];
+                ranks[rates[rank].member] = rank;
                 rank++;
             }
         } else {
             //(newRate < oldRate)
             // Push rates up
-            while (rank > 0 && newRate < sortedRates[rank - 1].rate) {
-                sortedRates[rank] = sortedRates[rank - 1];
-                memberRank[sortedRates[rank].member] = rank;
+            while (rank > 0 && newRate < rates[rank - 1].rate) {
+                rates[rank] = rates[rank - 1];
+                ranks[rates[rank].member] = rank;
                 rank--;
             }
         }
 
-        sortedRates[rank] = MemberRate({member: msg.sender, rate: newRate});
-        memberRank[msg.sender] = rank;
+        rates[rank] = MemberRate({member: msg.sender, rate: newRate});
+        ranks[msg.sender] = rank;
 
         emit MemberRateChanged(msg.sender, oldRate, oldRank, newRate, rank);
 
-        // Check if median changes
-        if (currentRate != sortedRates[MEDIAN_MEMBER].rate) {
-            currentRate = sortedRates[MEDIAN_MEMBER].rate;
+        // Check if median changes. The rate of the previous TG stays until half of the new members have voted
+        if (
+            rateVotes[governingTerm] >= MEDIAN_MEMBER &&
+            currentRate != rates[MEDIAN_MEMBER].rate
+        ) {
+            pastRateSum = _rateSum();
+            rateChangedAt = block.timestamp;
+            currentRate = rates[MEDIAN_MEMBER].rate;
             interestPeriods.push(
                 InterestPeriod({rate: currentRate, startedAt: block.timestamp})
             );
@@ -621,31 +713,78 @@ contract Finance is SharedStorage {
     );
     event InterestRateUpdated(uint256 newMedianRate);
 
+    /// @dev Sum of (rate * seconds) from the start until now
+    function _rateSum() private view returns (uint256) {
+        return pastRateSum + currentRate * (block.timestamp - rateChangedAt);
+    }
+
+    function _interest(Loan storage loan) private view returns (uint256) {
+        return
+            loan.interest +
+            (loan.principal * (_rateSum() - loan.rateSum)) /
+            (10_000 * 365 days); // Rates are annual, in basis points
+    }
+
+    /**
+     * @notice Lend ETH to the treasury. The loan earns simple interest at the current rate, which changes when the
+     * members' median vote changes. The lender can take it back at any time with withdrawLoan.
+     */
     //   receive() external payable {
     function lend() external payable {
-        Txn memory newTxn = Txn({
-            amount: int256(msg.value),
-            txnTime: block.timestamp,
-            rate: currentRate
-        });
+        Loan storage loan = loans[msg.sender];
+        loan.interest = _interest(loan);
+        loan.rateSum = _rateSum();
+        loan.principal += msg.value;
 
-        LenderTxns[msg.sender].push(newTxn);
+        _recordTxn(int256(msg.value));
         emit LoanReceived(msg.sender, int256(msg.value));
     }
 
     event LoanReceived(address indexed lender, int256 amount);
 
-    function getBalance() external view returns (int256 _sum) {
-        // Assuming rate = 0
-        for (uint16 i; i < LenderTxns[msg.sender].length; i++) {
-            _sum += LenderTxns[msg.sender][i].amount;
+    /**
+     * @notice Take back a loan, in part or in full. Interest is paid before principal. If the treasury is short, the
+     * call reverts and can be retried later.
+     * @param amount Amount in wei, or type(uint256).max for the full balance
+     */
+    function withdrawLoan(uint256 amount) external {
+        Loan storage loan = loans[msg.sender];
+        uint256 interest = _interest(loan);
+        if (amount == type(uint256).max) amount = loan.principal + interest;
+        require(amount > 0, "Nothing to withdraw");
+        require(amount <= loan.principal + interest, "Amount > balance");
+
+        // Recorded before sending, so a lender calling back cannot be paid twice
+        if (amount <= interest) {
+            loan.interest = interest - amount;
+        } else {
+            loan.interest = 0;
+            loan.principal -= amount - interest;
         }
-        return _sum;
+        loan.rateSum = _rateSum();
+        _recordTxn(-int256(amount));
+        _send(msg.sender, amount);
+        emit LoanRepaid(msg.sender, amount);
+    }
+
+    event LoanRepaid(address indexed lender, uint256 amount);
+
+    function _recordTxn(int256 amount) private {
+        LenderTxns[msg.sender].push(
+            Txn({amount: amount, txnTime: block.timestamp, rate: currentRate})
+        );
+    }
+
+    /// @notice The caller's outstanding loan, including interest
+    function getBalance() external view returns (uint256) {
+        Loan storage loan = loans[msg.sender];
+        return loan.principal + _interest(loan);
     }
 }
 
 contract Referendum is SharedStorage {
     uint256 public constant GOV_LENGTH = 10 weeks;
+    uint256 public constant REFERENDUM_DURATION = 1 days;
     uint256 public constant SUBMISSION_FEE = 0;
     uint8 public constant MIN_DRAFTS = 10;
     uint32 public constant MIN_VOTERS = 1_000_000;
@@ -665,6 +804,7 @@ contract Referendum is SharedStorage {
         uint256 voteCount; // Number of people voted for this draft
     }
     ConstitutionDraft[] public constitutionDrafts; // Index 0 is reserved, so that ID 0 means "none"
+    uint256 public firstDraftId; // First draft of the current TG. Earlier drafts belong to replaced TGs
 
     mapping(bytes32 => address[REQUIRED_REG]) public voterRegistrars; // The registrars for each voter hash
     mapping(address => uint256) public referendumVoteTime;
@@ -674,9 +814,11 @@ contract Referendum is SharedStorage {
     uint32 public referendumVoterCount; // Voters registered by 2 registrars
     uint256 public ratifiedConstitutionId;
 
-    mapping(address => mapping(address => int8)) private memberRegistrar; // member => registrar => vote (-1, 0, 1)
-    mapping(address => int256) public registrarScore; // registrar => (approvals - disapprovals)
-    mapping(address => uint256) private memberApprovalCount; // count of nonzero votes per member
+    // Each TG approves its own registrars: governingTerm => ...
+    mapping(uint256 => mapping(address => mapping(address => int8)))
+        private memberRegistrar; // member => registrar => vote (-1, 0, 1)
+    mapping(uint256 => mapping(address => int256)) public registrarScore; // registrar => (approvals - disapprovals)
+    mapping(uint256 => mapping(address => uint256)) private memberApprovalCount; // count of nonzero votes per member
 
     /**  
     @notice This function enables each Member to submit one constitution draft.
@@ -714,12 +856,16 @@ contract Referendum is SharedStorage {
     */
 
     function submitDraft(ConstitutionDraft memory draft) external payable {
-        require(candidateInfo[msg.sender].memberID > 0, "Not a member");
+        require(_isMember(msg.sender), "Not a member");
         require(
-            candidateInfo[msg.sender].submittedDraft == 0,
+            _member(msg.sender).submittedDraft == 0,
             "Already submitted"
         );
         require(getCurrentPhase() == Phase.Governance, "Wrong phase");
+        require(
+            block.timestamp <= electionEnd + GOV_LENGTH,
+            "Draft period ended"
+        );
         require(bytes(draft.description).length > 0, "Description required");
         require(
             bytes(draft.constitutionText).length > 0,
@@ -739,7 +885,7 @@ contract Referendum is SharedStorage {
         require(hashedOnChain == draft.hashedOffChain, "Incorrect Hash!"); 
 
         uint256 draftId = constitutionDrafts.length;
-        candidateInfo[msg.sender].submittedDraft = uint16(draftId);
+        _member(msg.sender).submittedDraft = uint16(draftId);
 
         draft.submittedAt = block.timestamp;
         draft.voteCount = 0;
@@ -764,22 +910,22 @@ contract Referendum is SharedStorage {
     // }
 
     function approveRegistrar(address registrar, int8 vote) external {
-        require(candidateInfo[msg.sender].memberID > 0, "Not a member");
+        require(_isMember(msg.sender), "Not a member");
         require(vote >= -1 && vote <= 1, "Vote must be -1, 0, or 1");
 
-        int8 oldVote = memberRegistrar[msg.sender][registrar];
+        int8 oldVote = memberRegistrar[governingTerm][msg.sender][registrar];
         if (oldVote == 0 && vote != 0) {
             require(
-                memberApprovalCount[msg.sender] < MAX_APPROVALS,
+                memberApprovalCount[governingTerm][msg.sender] < MAX_APPROVALS,
                 "Max votes reached"
             );
-            memberApprovalCount[msg.sender]++;
+            memberApprovalCount[governingTerm][msg.sender]++;
         } else if (oldVote != 0 && vote == 0) {
-            memberApprovalCount[msg.sender]--;
+            memberApprovalCount[governingTerm][msg.sender]--;
         }
 
-        memberRegistrar[msg.sender][registrar] = vote;
-        registrarScore[registrar] += (vote - oldVote);
+        memberRegistrar[governingTerm][msg.sender][registrar] = vote;
+        registrarScore[governingTerm][registrar] += (vote - oldVote);
     }
 
     /**  
@@ -818,7 +964,7 @@ contract Referendum is SharedStorage {
         bytes32[VOTER_BATCH] calldata voterHashes // 10 voter hashes in any order
     ) external {
         require(
-            registrarScore[msg.sender] >= REQUIRED_SCORE,
+            registrarScore[governingTerm][msg.sender] >= REQUIRED_SCORE,
             "Not enough approval"
         );
         require(getCurrentPhase() == Phase.Governance, "Wrong phase");
@@ -883,14 +1029,18 @@ contract Referendum is SharedStorage {
     // }
 
     function startReferendum() external {
+        require(referendumEnd == 0, "Referendum already started");
+        require(getCurrentPhase() == Phase.Governance, "Wrong phase");
         require(
             electionEnd + GOV_LENGTH < block.timestamp,
             "Cannot start referendum yet"
         );
-        require(referendumEnd == 0, "Referendum already started");
-        require(constitutionDrafts.length > MIN_DRAFTS, "Not enough drafts");
+        require(
+            constitutionDrafts.length - firstDraftId >= MIN_DRAFTS,
+            "Not enough drafts"
+        );
         require(referendumVoterCount >= MIN_VOTERS, "Not enough voters");
-        referendumEnd = block.timestamp + 1 days;
+        referendumEnd = block.timestamp + REFERENDUM_DURATION;
 
         emit ReferendumStarted();
     }
@@ -904,7 +1054,9 @@ contract Referendum is SharedStorage {
             "Invalid draft list"
         );
         require(
-            referendumVoteTime[msg.sender] == REQUIRED_REG,
+            referendumVoteTime[msg.sender] >= REQUIRED_REG && // Registered twice
+                referendumVoteTime[msg.sender] <
+                referendumEnd - REFERENDUM_DURATION, // Not voted in this referendum
             "Voted or Not registered"
         );
 
@@ -913,7 +1065,7 @@ contract Referendum is SharedStorage {
         for (uint256 i = 0; i < _drafts.length; i++) {
             uint256 _draftId = _drafts[i];
             require(
-                _draftId > 0 && _draftId < constitutionDrafts.length,
+                _draftId >= firstDraftId && _draftId < constitutionDrafts.length,
                 "Invalid draft"
             );
             require(!votedForDrafts[_draftId], "Repetitive draftId");
@@ -931,37 +1083,47 @@ contract Referendum is SharedStorage {
         external
         returns (uint256, ConstitutionDraft memory)
     {
-        if (ratifiedConstitutionId > 0)
-            return (
-                ratifiedConstitutionId,
-                constitutionDrafts[ratifiedConstitutionId]
+        if (ratifiedConstitutionId < firstDraftId) {
+            require(
+                referendumEnd > 0 && referendumEnd < block.timestamp,
+                "Call after Referendum"
             );
-
-        require(
-            referendumEnd > 0 && referendumEnd < block.timestamp,
-            "Call after Referendum"
+            require(_recordResult(), "No votes cast");
+        }
+        return (
+            ratifiedConstitutionId,
+            constitutionDrafts[ratifiedConstitutionId]
         );
+    }
 
+    /// @dev Ratifies the winner of the referendum that ended. Returns false if nobody voted
+    function _recordResult() private returns (bool) {
         uint256 _winningDraftId;
         uint256 _maxVotes = 0;
 
-        for (uint256 i = 1; i < constitutionDrafts.length; i++) {
+        for (uint256 i = firstDraftId; i < constitutionDrafts.length; i++) {
             if (constitutionDrafts[i].voteCount > _maxVotes) {
                 _maxVotes = constitutionDrafts[i].voteCount;
                 _winningDraftId = i;
             }
         }
+        if (_winningDraftId == 0) return false;
 
-        require(_winningDraftId > 0, "No votes cast");
-        ratifiedConstitutionId = _winningDraftId;
+        ratifiedConstitutionId = _winningDraftId; // Supersedes the result of any earlier referendum
+        emit ConstitutionRatified(
+            _winningDraftId,
+            constitutionDrafts[_winningDraftId]
+        );
+        return true;
+    }
 
-        ConstitutionDraft memory _ratifiedConstitution = constitutionDrafts[
-            _winningDraftId
-        ];
-
-        emit ConstitutionRatified(_winningDraftId, _ratifiedConstitution);
-
-        return (_winningDraftId, _ratifiedConstitution);
+    /// @dev Prepares for the drafts and referendum of the next TG
+    function _resetReferendum() internal {
+        if (referendumEnd > 0 && ratifiedConstitutionId < firstDraftId) {
+            _recordResult(); // In case nobody asked for the result yet
+        }
+        referendumEnd = 0;
+        firstDraftId = constitutionDrafts.length;
     }
 
     event ConstitutionRatified(
@@ -974,20 +1136,18 @@ contract Referendum is SharedStorage {
 
 /// @author Dr. Daniel Armani
 contract SmartConstitution is Formation, Governance, Referendum, Finance {
+    uint256 public constant TG_DEADLINE = 24 weeks;
     uint256 public immutable startTime;
+    address public immutable coalition; // Appoints the Neutral Registrars (README vi.1)
 
+    /// @dev The deployer acts for the International Coalition, so deploy from an account it controls
     constructor(
         address[NEUTRAL_REGISTRARS] memory _neutralAgents,
         string memory _interimConstitution
     ) {
-        agents = _neutralAgents;
-        for (uint256 i = 0; i < NEUTRAL_REGISTRARS; i++) {
-            isAgent[_neutralAgents[i]] = true;
-        }
-
+        coalition = msg.sender;
         startTime = block.timestamp;
-        RegistrationEnd = startTime + 4 weeks;
-        electionEnd = RegistrationEnd + CAMPAIGN_DURATION + ELECTION_DURATION;
+        _startElection(_neutralAgents);
 
         // proposals[0] is this Interim Constitution
         Proposal storage _proposal = proposals.push();
@@ -999,5 +1159,28 @@ contract SmartConstitution is Formation, Governance, Referendum, Finance {
 
         // constitutionDrafts[0] is reserved, as ID 0 means "none"
         constitutionDrafts.push();
+        firstDraftId = 1;
+    }
+
+    /**
+     * @notice Replace a TG that did not fulfill its duties within 24 weeks (README iv). The coalition appoints three
+     * new registrars, and a new election starts. The current TG stays in office until the votes are counted.
+     * @dev Whether the duties are fulfilled is partly off-chain (e.g. national elections), so the coalition decides.
+     */
+    function replaceGovernment(
+        address[NEUTRAL_REGISTRARS] calldata _newAgents
+    ) external {
+        require(msg.sender == coalition, "Only the coalition");
+        Phase phase = getCurrentPhase();
+        require(
+            phase == Phase.Governance || phase == Phase.Ratification,
+            "Election or referendum in progress"
+        );
+        require(
+            block.timestamp > electionEnd + TG_DEADLINE,
+            "TG still has time"
+        );
+        _resetReferendum();
+        _startElection(_newAgents);
     }
 }

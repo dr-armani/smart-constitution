@@ -295,12 +295,15 @@ The contract must be compiled with `viaIR` enabled (set in `foundry.toml` and `c
 
 ### Steps That Need Separate Transactions
 
-Anyone may send these transactions:
-
-- **Counting the election votes:** after the election, call `countVotes(200)` until `membersElected()` is true. Then `getElectionResults()` returns the 100 Members in order of votes.
-- **Paying for a ratified Proposal:** call `executePayment(proposalId, paymentIndex)` once for each payment in `getPayments(proposalId)`. A failed payment can be retried.
+- **Counting the election votes (anyone):** after the election, call `countVotes(200)` until `membersElected()` is true. Then `getElectionResults()` returns the 100 Members in order of votes.
+- **Paying for a ratified Proposal (any Member):** call `executePayment(proposalId, paymentIndex)` once for each payment in `getPayments(proposalId)`. A failed payment can be retried. If the treasury cannot cover every payment, the Members choose which one to make first.
+- **Replacing a failed TG (the coalition):** 24 weeks after the election, call `replaceGovernment(newRegistrars)`. The deployer of the contract acts for the coalition, so deploy it from an account the coalition controls. The existing TG stays in office until the votes of the new election are counted. Its pending Proposals then lapse, but the payments it ratified remain due.
 
 A voter who approves more than about 500 candidates needs to split them across several `voteCandidates` calls.
+
+### Loans to the Treasury
+
+Anyone may `lend` ETH to the TG. A loan earns simple annual interest at `currentRate`, the median of the rates proposed by the Members, and changes with it. The lender may take back all or part of the balance at any time with `withdrawLoan(amount)`, as long as the treasury has enough ETH.
 
 ---
 
